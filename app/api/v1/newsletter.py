@@ -1,7 +1,8 @@
-from fastapi import APIRouter, status
+from fastapi import APIRouter, BackgroundTasks, status
 
 from app.database.repositories import repository
 from app.schemas.newsletter import NewsletterStatusResponse, NewsletterSubscribeRequest
+from app.services import crm_sync
 from app.services.smtp_service import smtp_service
 
 router = APIRouter(prefix="/newsletter", tags=["Newsletter"])
@@ -39,7 +40,7 @@ async def subscribe_newsletter(payload: NewsletterSubscribeRequest):
 
 
 @router.get("/confirm", response_model=NewsletterStatusResponse)
-async def confirm_newsletter(token: str):
+async def confirm_newsletter(token: str, background: BackgroundTasks):
     rec = await repository.confirm_newsletter(token)
     mail_result = await smtp_service.send_newsletter_confirmed_notice(rec["email"])
     await repository.log_email(
@@ -48,6 +49,7 @@ async def confirm_newsletter(token: str):
         template_name="newsletter_welcome",
         result=mail_result,
     )
+    background.add_task(crm_sync.sync_newsletter, rec["email"])
     return NewsletterStatusResponse(
         email=rec["email"],
         status="confirmed",

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, status
 
 from app.api.deps import RequestAuthContext, get_optional_user
 from app.core.config import get_settings
@@ -8,6 +8,7 @@ from app.schemas.enquiries import (
     ProductWaitlistRequest,
     ProjectEnquiryRequest,
 )
+from app.services import crm_sync
 from app.services.email_templates import render_email_template
 from app.services.smtp_service import smtp_service
 
@@ -17,6 +18,7 @@ router = APIRouter(prefix="/projects", tags=["Projects & Waitlists"])
 @router.post("", response_model=EnquiryResponse, status_code=status.HTTP_201_CREATED)
 async def submit_project_enquiry(
     payload: ProjectEnquiryRequest,
+    background: BackgroundTasks,
     ctx: RequestAuthContext | None = Depends(get_optional_user),
 ):
     if payload.website_hp.strip():
@@ -31,6 +33,7 @@ async def submit_project_enquiry(
         template_name="project_notification",
         result=mail_result,
     )
+    background.add_task(crm_sync.sync_project, created, data)
     return EnquiryResponse(
         id=str(created.get("id", "")),
         status="received",
@@ -41,6 +44,7 @@ async def submit_project_enquiry(
 @router.post("/waitlist", response_model=EnquiryResponse, status_code=status.HTTP_201_CREATED)
 async def submit_product_waitlist(
     payload: ProductWaitlistRequest,
+    background: BackgroundTasks,
     ctx: RequestAuthContext | None = Depends(get_optional_user),
 ):
     if payload.website_hp.strip():
@@ -74,6 +78,7 @@ async def submit_product_waitlist(
         template_name="product_waitlist",
         result=mail_result,
     )
+    background.add_task(crm_sync.sync_waitlist, created, data)
     return EnquiryResponse(
         id=str(created.get("id", "")),
         status="received",

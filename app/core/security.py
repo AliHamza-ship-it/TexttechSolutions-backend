@@ -59,14 +59,22 @@ class SupabaseJWTVerifier:
             ) from exc
 
         alg = header.get("alg", "")
-        if alg not in ("RS256", "ES256", "EdDSA"):
+        legacy_secret = self._settings.SUPABASE_JWT_SECRET
+        if alg == "HS256" and legacy_secret:
+            # Legacy Supabase projects sign with a shared secret. Only accepted when YOU configured that secret,
+            # so a token can never pick its own key (no algorithm-confusion with the public JWKS keys).
+            pass
+        elif alg not in ("RS256", "ES256", "EdDSA"):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unsupported JWT signing algorithm.",
             )
 
         try:
-            signing_key = self._get_jwk_client().get_signing_key_from_jwt(token)
+            if alg == "HS256":
+                verify_key: Any = legacy_secret
+            else:
+                verify_key = self._get_jwk_client().get_signing_key_from_jwt(token).key
             decode_kwargs: dict[str, Any] = {
                 "algorithms": [alg],
                 "audience": self._settings.SUPABASE_JWT_AUDIENCE,
@@ -81,7 +89,7 @@ class SupabaseJWTVerifier:
             if issuer:
                 decode_kwargs["issuer"] = issuer
 
-            claims = jwt.decode(token, signing_key.key, **decode_kwargs)
+            claims = jwt.decode(token, verify_key, **decode_kwargs)
         except jwt.ExpiredSignatureError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -139,6 +147,36 @@ class SupabaseJWTVerifier:
             email_verified=email_verified,
             role=role,
             claims=claims,
+        )
+
+    async def verify(self, token: str, require_verified_email: bool = True) -> AuthenticatedUser:
+        """Verify locally; if the key type can't be checked locally, ask Supabase Auth itself.
+
+        Local check covers new projects (ES256/RS256 via JWKS) and legacy HS256 when SUPABASE_JWT_SECRET is set.
+        For a legacy HS256 project without the secret configured (or when the JWKS can't be fetched), Supabase's
+        GET /auth/v1/user is the authority: it only answers for a valid, unexpired, unrevoked token.
+        """
+        try:
+            return self.verify_access_token(token, require_verified_email=require_verified_email)
+        except HTTPException as exc:
+            detail = str(exc.detail).lower()
+            if "algorithm" not in detail and "signing key" not in detail:
+                raise
+        from app.services.supabase_service import supabase_auth_client  # local import: avoid a cycle
+
+        user = await supabase_auth_client.get_user_by_token(token)
+        sub = str(user.get("id") or "")
+        if not sub:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session.")
+        app_meta = user.get("app_metadata") or {}
+        if require_verified_email and user.get("is_anonymous"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Verified user account required.")
+        return AuthenticatedUser(
+            user_id=sub,
+            email=str(user.get("email") or ""),
+            email_verified=bool(user.get("email_confirmed_at") or user.get("confirmed_at")),
+            role=str(app_meta.get("role") or user.get("role") or "authenticated"),
+            claims={"sub": sub, "email": user.get("email"), "app_metadata": app_meta, "verified_by": "supabase"},
         )
 
 

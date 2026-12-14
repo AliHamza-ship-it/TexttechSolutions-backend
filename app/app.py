@@ -31,6 +31,7 @@ def create_app() -> FastAPI:
             "environment": settings.APP_ENV,
             "smtp_configured": bool(settings.SMTP_HOST),
             "supabase_configured": bool(settings.SUPABASE_URL),
+            "clickup_configured": settings.clickup_enabled,
         }
 
     app.include_router(api_router)

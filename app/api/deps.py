@@ -36,7 +36,7 @@ async def get_current_user(request: Request) -> RequestAuthContext:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
         )
-    verified = jwt_verifier.verify_access_token(token, require_verified_email=True)
+    verified = await jwt_verifier.verify(token, require_verified_email=True)
     profile, db_role = await repository.get_profile_and_role(verified.user_id, user_jwt=token)
     effective_role = "admin" if db_role == "admin" else verified.role
     if effective_role not in ("admin", "user"):
@@ -57,7 +57,7 @@ async def get_optional_user(request: Request) -> RequestAuthContext | None:
     if not token:
         return None
     try:
-        verified = jwt_verifier.verify_access_token(token, require_verified_email=False)
+        verified = await jwt_verifier.verify(token, require_verified_email=False)
         _, db_role = await repository.get_profile_and_role(verified.user_id, user_jwt=token)
         return RequestAuthContext(user=verified, token=token, role=db_role)
     except HTTPException:

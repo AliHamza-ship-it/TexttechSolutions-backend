@@ -1,9 +1,10 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, BackgroundTasks, Depends, status
 
 from app.api.deps import RequestAuthContext, get_optional_user
 from app.core.config import get_settings
 from app.database.repositories import repository
 from app.schemas.enquiries import EnquiryResponse, FeedbackSubmissionRequest
+from app.services import crm_sync
 from app.services.email_templates import render_email_template
 from app.services.smtp_service import smtp_service
 
@@ -13,6 +14,7 @@ router = APIRouter(prefix="/feedback", tags=["Feedback"])
 @router.post("", response_model=EnquiryResponse, status_code=status.HTTP_201_CREATED)
 async def submit_feedback(
     payload: FeedbackSubmissionRequest,
+    background: BackgroundTasks,
     ctx: RequestAuthContext | None = Depends(get_optional_user),
 ):
     if payload.website_hp.strip():
@@ -47,6 +49,7 @@ async def submit_feedback(
         template_name="client_feedback",
         result=mail_result,
     )
+    background.add_task(crm_sync.sync_feedback, created, data)
     return EnquiryResponse(
         id=str(created.get("id", "")),
         status="received",

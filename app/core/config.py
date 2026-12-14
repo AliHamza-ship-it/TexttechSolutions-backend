@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     SUPABASE_JWT_ISSUER: str = Field(default="")
     SUPABASE_JWKS_URL: str = Field(default="")
     SUPABASE_JWT_AUDIENCE: str = Field(default="authenticated")
+    # Only for projects that still sign tokens with the LEGACY shared secret (HS256).
+    # Supabase -> Project Settings -> JWT Keys -> "Legacy JWT Secret". Leave empty for new (ES256/RS256) projects.
+    # If empty and a token is HS256, the backend asks Supabase directly whether the token is valid instead.
+    SUPABASE_JWT_SECRET: str = Field(default="")
 
     SMTP_HOST: str = Field(default="")
     SMTP_PORT: int = Field(default=587)
@@ -44,9 +48,61 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str = Field(default="")
 
+    # ClickUp automation (leads, support and onboarding tasks)
+    CLICKUP_API_TOKEN: str = Field(default="")
+    CLICKUP_TEAM_ID: str = Field(default="")  # "Workspace ID" (needed only for the webhook)
+    CLICKUP_LIST_ID: str = Field(default="")  # default list that receives every new task
+    CLICKUP_LIST_ID_CONTACT: str = Field(default="")
+    CLICKUP_LIST_ID_PROJECT: str = Field(default="")
+    CLICKUP_LIST_ID_WAITLIST: str = Field(default="")
+    CLICKUP_LIST_ID_FEEDBACK: str = Field(default="")
+    CLICKUP_LIST_ID_SIGNUP: str = Field(default="")
+    CLICKUP_LIST_ID_NEWSLETTER: str = Field(default="")
+    CLICKUP_ASSIGNEE_IDS: str = Field(default="")  # comma separated ClickUp user ids
+    CLICKUP_WEBHOOK_SECRET: str = Field(default="")  # returned by ClickUp when the webhook is created
+    CLICKUP_DUE_IN_HOURS: int = Field(default=24)
+
+    # --- ClickUp -> AI -> GitHub pull request pipeline (website change requests) ---
+    # List where you create "change the website" tickets. Only tasks in THIS list can trigger the AI.
+    CLICKUP_CHANGE_LIST_ID: str = Field(default="")
+    # The status you set by hand to approve a ticket for the AI (compared case-insensitively).
+    CLICKUP_CHANGE_TRIGGER_STATUS: str = Field(default="approved for ai")
+    # Fine-grained GitHub token with "Contents: read/write" on the FRONTEND repo only.
+    GITHUB_DISPATCH_TOKEN: str = Field(default="")
+    GITHUB_FRONTEND_REPO: str = Field(default="")  # "owner/repo"
+    GITHUB_DISPATCH_EVENT: str = Field(default="clickup-change-request")
+    # Shared secret the GitHub workflow uses to call back /integrations/clickup/ci-callback
+    CI_CALLBACK_SECRET: str = Field(default="")
+
     @property
     def is_production(self) -> bool:
         return self.APP_ENV.lower() == "production"
+
+    @property
+    def change_pipeline_enabled(self) -> bool:
+        return bool(
+            self.CLICKUP_API_TOKEN
+            and self.CLICKUP_CHANGE_LIST_ID
+            and self.GITHUB_DISPATCH_TOKEN
+            and self.GITHUB_FRONTEND_REPO
+        )
+
+    @property
+    def clickup_enabled(self) -> bool:
+        return bool(self.CLICKUP_API_TOKEN and (self.CLICKUP_LIST_ID or self.CLICKUP_LIST_ID_CONTACT))
+
+    def clickup_list_for(self, kind: str) -> str:
+        specific = getattr(self, f"CLICKUP_LIST_ID_{kind.upper()}", "") or ""
+        return specific or self.CLICKUP_LIST_ID
+
+    @property
+    def clickup_assignees(self) -> list[int]:
+        out: list[int] = []
+        for part in self.CLICKUP_ASSIGNEE_IDS.split(","):
+            part = part.strip()
+            if part.isdigit():
+                out.append(int(part))
+        return out
 
     @property
     def resolved_jwks_url(self) -> str:

@@ -19,6 +19,8 @@ def reset_memory_store():
     memory_store.feedback.clear()
     memory_store.newsletter.clear()
     memory_store.email_logs.clear()
+    from app.database.repositories import DEFAULT_BLOG_POSTS
+    memory_store.blog_posts[:] = [dict(p) for p in DEFAULT_BLOG_POSTS]
     yield
 
 

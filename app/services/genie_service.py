@@ -80,6 +80,9 @@ VERIFIED_KB: list[dict[str, Any]] = [
 ]
 
 
+PRODUCT_NAMES = {"petroa", "petroos", "twinly", "extracto", "an1", "martbook"}
+
+
 async def answer_genie_question(message: str) -> dict[str, Any]:
     """Answer visitor questions strictly from verified company KB, with optional AI provider grounding."""
     normalized = re.sub(r"[^a-z0-9\s]", " ", message.lower()).strip()
@@ -92,6 +95,8 @@ async def answer_genie_question(message: str) -> dict[str, Any]:
         for kw in entry["keywords"]:
             if " " in kw and kw in normalized:
                 score += 3
+            elif kw in PRODUCT_NAMES and kw in tokens:
+                score += 3  # "tell me about PetroA" is about the product, not the company
             elif kw in tokens or kw in normalized:
                 score += 1
         if score > best_score:

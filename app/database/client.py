@@ -1,9 +1,26 @@
+import logging
 from typing import Any
 
 import httpx
 from fastapi import HTTPException, status
 
 from app.core.config import Settings, get_settings
+
+
+logger = logging.getLogger("texttech.db")
+
+
+def _fail(op: str, table: str, resp: httpx.Response) -> HTTPException:
+    """Log the REAL Supabase/PostgREST error (code + message) and return a safe 502 for the browser."""
+    try:
+        body = resp.json()
+    except ValueError:
+        body = {"message": resp.text[:300]}
+    code = body.get("code", "") if isinstance(body, dict) else ""
+    msg = body.get("message", "") if isinstance(body, dict) else str(body)[:300]
+    hint = body.get("hint", "") if isinstance(body, dict) else ""
+    logger.error("Supabase %s on %s failed: HTTP %s code=%s message=%s hint=%s", op, table, resp.status_code, code, msg, hint)
+    return HTTPException(status_code=502, detail=f"Database {op} failed on {table}.")
 
 
 class SupabaseRestClient:
@@ -26,13 +43,22 @@ class SupabaseRestClient:
                 detail="Database connection is not configured.",
             )
         api_key = self._settings.SUPABASE_SERVICE_ROLE_KEY if service_role else self._settings.SUPABASE_ANON_KEY
+        if service_role and not api_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="SUPABASE_SERVICE_ROLE_KEY is not set in .env.",
+            )
         bearer = self._settings.SUPABASE_SERVICE_ROLE_KEY if service_role else (user_jwt or self._settings.SUPABASE_ANON_KEY)
-        return {
+        headers = {
             "apikey": api_key,
-            "Authorization": f"Bearer {bearer}",
             "Content-Type": "application/json",
             "Prefer": prefer,
         }
+        # Legacy keys are JWTs (eyJ...) and go in Authorization too. New "sb_secret_/sb_publishable_" keys are
+        # NOT JWTs: sending them as a Bearer token is rejected, so only the apikey header is used for them.
+        if bearer and not bearer.startswith("sb_"):
+            headers["Authorization"] = f"Bearer {bearer}"
+        return headers
 
     async def select(
         self,
@@ -48,7 +74,7 @@ class SupabaseRestClient:
                 headers=self._headers(user_jwt=user_jwt, service_role=service_role),
             )
         if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Database query failed on {table}.")
+            raise _fail("query", table, resp)
         return resp.json() if resp.content else []
 
     async def insert(
@@ -65,7 +91,7 @@ class SupabaseRestClient:
                 headers=self._headers(user_jwt=user_jwt, service_role=service_role),
             )
         if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Database insert failed on {table}.")
+            raise _fail("insert", table, resp)
         rows = resp.json() if resp.content else []
         return rows[0] if isinstance(rows, list) and rows else payload
 
@@ -85,7 +111,7 @@ class SupabaseRestClient:
                 headers=self._headers(user_jwt=user_jwt, service_role=service_role),
             )
         if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Database update failed on {table}.")
+            raise _fail("update", table, resp)
         return resp.json() if resp.content else []
 
     async def upsert(
@@ -104,7 +130,7 @@ class SupabaseRestClient:
                 headers=headers,
             )
         if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Database upsert failed on {table}.")
+            raise _fail("upsert", table, resp)
         rows = resp.json() if resp.content else []
         return rows[0] if isinstance(rows, list) and rows else payload
 

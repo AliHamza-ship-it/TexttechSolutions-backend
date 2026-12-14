@@ -174,6 +174,29 @@ class ContentRepository:
         )
         return profile
 
+    async def ensure_profile(self, user_id: str, full_name: str, email: str) -> dict[str, Any]:
+        """Login/verify helper: create the profile if missing, otherwise only mark it verified.
+
+        Unlike upsert_profile it never overwrites a name the user changed on the Account page.
+        """
+        if not db_client.is_configured:
+            existing = memory_store.profiles.get(user_id)
+            if existing:
+                existing["email_verified"] = True
+                return existing
+            return await self.upsert_profile(user_id, full_name, email, email_verified=True)
+
+        rows = await db_client.select("profiles", params={"id": f"eq.{user_id}", "select": "*"}, service_role=True)
+        if not rows:
+            return await self.upsert_profile(user_id, full_name, email, email_verified=True)
+        profile = rows[0]
+        if not profile.get("email_verified"):
+            updated = await db_client.update(
+                "profiles", {"id": f"eq.{user_id}"}, {"email_verified": True}, service_role=True
+            )
+            profile = updated[0] if updated else {**profile, "email_verified": True}
+        return profile
+
     async def get_profile_and_role(self, user_id: str, user_jwt: str | None = None) -> tuple[dict[str, Any] | None, str]:
         if not db_client.is_configured:
             return memory_store.profiles.get(user_id), memory_store.roles.get(user_id, "user")
@@ -376,6 +399,65 @@ class ContentRepository:
             service_role=True,
         )
         return updated[0]
+
+    # ------------------------------------------------------------------
+    # ClickUp linkage
+    # ------------------------------------------------------------------
+    _CLICKUP_MEMORY_LISTS = {
+        "contact_enquiries": "contact_enquiries",
+        "project_enquiries": "project_enquiries",
+        "product_waitlist_enquiries": "waitlist",
+        "feedback_submissions": "feedback",
+    }
+
+    async def attach_clickup_task(self, table: str, record_id: str, task_id: str, task_url: str) -> None:
+        payload = {"clickup_task_id": task_id, "clickup_task_url": task_url}
+        if not db_client.is_configured:
+            if table == "profiles":
+                if record_id in memory_store.profiles:
+                    memory_store.profiles[record_id].update(payload)
+                return
+            for rec in getattr(memory_store, self._CLICKUP_MEMORY_LISTS.get(table, ""), []):
+                if str(rec.get("id")) == record_id:
+                    rec.update(payload)
+            return
+        await db_client.update(table, {"id": f"eq.{record_id}"}, payload, service_role=True)
+
+    # ClickUp status name -> our enquiry status
+    _STATUS_MAP = {
+        "contact_enquiries": {
+            "to do": "new", "open": "new", "new": "new",
+            "in progress": "reviewed", "review": "reviewed", "reviewed": "reviewed",
+            "contacted": "replied", "replied": "replied", "complete": "replied", "completed": "replied",
+            "closed": "archived", "done": "archived", "archived": "archived",
+        },
+        "project_enquiries": {
+            "to do": "new", "open": "new", "new": "new",
+            "in progress": "qualified", "qualified": "qualified",
+            "quoted": "quoted", "contacted": "quoted", "complete": "quoted", "completed": "quoted",
+            "closed": "archived", "done": "archived", "archived": "archived",
+        },
+    }
+
+    async def apply_clickup_status(self, clickup_task_id: str, clickup_status: str) -> dict[str, str] | None:
+        """Mirror a ClickUp status change onto the matching enquiry. Returns what changed."""
+        key = (clickup_status or "").strip().lower()
+        for table, mapping in self._STATUS_MAP.items():
+            new_status = mapping.get(key)
+            if not new_status:
+                continue
+            if not db_client.is_configured:
+                for rec in getattr(memory_store, table):
+                    if rec.get("clickup_task_id") == clickup_task_id:
+                        rec["status"] = new_status
+                        return {"table": table, "id": str(rec.get("id")), "status": new_status}
+                continue
+            rows = await db_client.update(
+                table, {"clickup_task_id": f"eq.{clickup_task_id}"}, {"status": new_status}, service_role=True
+            )
+            if rows:
+                return {"table": table, "id": str(rows[0].get("id")), "status": new_status}
+        return None
 
     async def log_email(self, recipient: str, subject: str, template_name: str, result: dict[str, str]) -> None:
         status_val = "sent" if result.get("status") == "sent" else ("queued" if result.get("status") == "skipped" else "failed")
