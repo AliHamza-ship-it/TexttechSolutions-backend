@@ -21,9 +21,54 @@ API_BASE = "https://api.clickup.com/api/v2"
 PRIORITY_URGENT, PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW = 1, 2, 3, 4
 
 
+# Closest existing status to use when a list does not have the one we want (first match wins).
+STATUS_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "ai working": ("ai working", "in progress", "doing", "working"),
+    "in review": ("in review", "review", "ready for review", "in progress"),
+    "deployed": ("deployed", "complete", "completed", "done", "closed"),
+    "ai failed": ("ai failed", "blocked", "failed", "to do", "open"),
+}
+
+
+def explain_error(status: int, body: str) -> str:
+    """Turn a ClickUp API failure into a sentence that says what to change."""
+    ecode, err = "", ""
+    try:
+        import json
+
+        data = json.loads(body)
+        ecode, err = str(data.get("ECODE", "")), str(data.get("err", ""))
+    except (ValueError, AttributeError):
+        err = (body or "")[:120]
+    low = err.lower()
+    if ecode == "OAUTH_027" or "team not authorized" in low:
+        return (
+            "ClickUp says this token's account is not a member of the workspace that owns that list "
+            "(Team not authorized). The API token and CLICKUP_CHANGE_LIST_ID must come from the SAME ClickUp "
+            "account and workspace. Run `uv run python scripts/clickup_discover.py` to see what your token can reach."
+        )
+    if ecode == "OAUTH_055" or "list not found" in low:
+        return (
+            "ClickUp cannot find a list with the id in CLICKUP_CHANGE_LIST_ID. Open the list in ClickUp and copy "
+            "the number after /v/li/ in the address bar (or run `uv run python scripts/clickup_discover.py`)."
+        )
+    if status == 401 or ecode in ("OAUTH_017", "OAUTH_019") or "token invalid" in low:
+        return "The ClickUp API token is invalid or was regenerated. Create a new one (Settings -> Apps -> API Token) and update CLICKUP_API_TOKEN."
+    if ecode == "ITEM_114" or "status does not exist" in low:
+        return (
+            "ClickUp does not have that status in this list. Add the statuses TO DO, APPROVED FOR AI, AI WORKING, "
+            "IN REVIEW, DEPLOYED, AI FAILED to the list (list menu -> Edit statuses), or ignore this: the website "
+            "falls back to the closest status the list already has."
+        )
+    if status == 429:
+        return "ClickUp rate limit reached. Wait a minute and try again."
+    return f"ClickUp answered {status} {ecode} {err}".strip()
+
+
 class ClickUpService:
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings
+        self.last_error: str = ""
 
     @property
     def settings(self) -> Settings:
@@ -38,14 +83,17 @@ class ClickUpService:
         return {"Authorization": self.settings.CLICKUP_API_TOKEN, "Content-Type": "application/json"}
 
     async def _request(self, method: str, path: str, json: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        self.last_error = ""
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.request(method, f"{API_BASE}{path}", json=json, headers=self._headers())
         except httpx.HTTPError as exc:
             logger.warning("ClickUp request failed (%s %s): %s", method, path, exc)
+            self.last_error = "Could not reach ClickUp (network problem). Try again in a moment."
             return None
         if resp.status_code >= 400:
             logger.warning("ClickUp %s %s -> %s %s", method, path, resp.status_code, resp.text[:300])
+            self.last_error = explain_error(resp.status_code, resp.text)
             return None
         return resp.json() if resp.content else {}
 
@@ -114,10 +162,41 @@ class ClickUpService:
             })
         return out
 
-    async def set_status(self, task_id: str, status: str) -> bool:
+    async def list_statuses(self, list_id: str) -> list[str]:
+        """Names of the statuses this ClickUp list really has (lower-case). Empty if they cannot be read."""
+        if not (self.is_configured_for_api and list_id):
+            return []
+        data = await self._request("GET", f"/list/{list_id}")
+        return [str(x.get("status", "")).strip().lower() for x in (data or {}).get("statuses", []) if x.get("status")]
+
+    async def resolve_status(self, wanted: str, list_id: str) -> str | None:
+        """Pick the status to use: the wanted one if the list has it, else the closest default ClickUp status.
+
+        A fresh ClickUp list only has TO DO / IN PROGRESS / COMPLETE. Asking for a status the list lacks makes
+        ClickUp answer 400 ITEM_114, so we map to what exists and never fail the pipeline over a colour label.
+        Returns None when nothing suitable exists. If the list cannot be read, the wanted name is tried as-is.
+        """
+        available = await self.list_statuses(list_id)
+        if not available:
+            return wanted
+        for candidate in STATUS_FALLBACKS.get(wanted.strip().lower(), (wanted.strip().lower(),)):
+            if candidate in available:
+                return candidate
+        return None
+
+    async def set_status(self, task_id: str, status: str, list_id: str = "") -> bool:
         if not self.is_configured_for_api:
             return False
-        return await self._request("PUT", f"/task/{task_id}", json={"status": status}) is not None
+        list_id = list_id or self.settings.CLICKUP_CHANGE_LIST_ID
+        if not list_id:
+            task = await self.get_task(task_id)
+            list_id = str(((task or {}).get("list") or {}).get("id", ""))
+        target = await self.resolve_status(status, list_id)
+        if target is None:
+            logger.info("ClickUp list %s has no status close to '%s'; leaving the status unchanged", list_id, status)
+            self.last_error = explain_error(400, '{"err":"Status does not exist","ECODE":"ITEM_114"}')
+            return False
+        return await self._request("PUT", f"/task/{task_id}", json={"status": target}) is not None
 
     @property
     def is_configured_for_api(self) -> bool:

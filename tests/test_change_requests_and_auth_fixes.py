@@ -170,3 +170,232 @@ def test_verify_email_with_access_token_signs_in(client, monkeypatch):
 def test_verify_email_needs_some_token(client):
     r = client.post("/api/v1/auth/verify-email", json={})
     assert r.status_code == 422
+
+
+def test_save_profile_creates_missing_profile(client, monkeypatch):
+    from app.core.security import AuthenticatedUser
+
+    uid = "u-missing"
+    monkeypatch.setattr(jwt_verifier, "verify_access_token", lambda token, require_verified_email=True: AuthenticatedUser(
+        user_id=uid, email="ali@example.com", email_verified=True, role="authenticated", claims={"sub": uid}))
+    r = client.patch("/api/v1/auth/me", headers={"Authorization": "Bearer t.t.t"},
+                     json={"full_name": "Ali Hamza", "company_name": "SysStacks", "phone": "987562184256"})
+    assert r.status_code == 200, r.text
+    assert r.json()["company_name"] == "SysStacks" and memory_store.profiles[uid]["phone"] == "987562184256"
+
+
+def test_db_error_explains_fix_outside_production():
+    from app.database.client import _fail
+    resp = httpx.Response(403, json={"code": "42501", "message": "permission denied for function is_admin"},
+                          request=httpx.Request("GET", "http://x"))
+    exc = _fail("query", "profiles", resp)
+    assert "006_fix_permissions.sql" in exc.detail and "is_admin" in exc.detail
+
+
+# ----------------------------- ClickUp error explanations + Gemini fallback -----------------------------
+
+def test_explain_error_names_the_fix():
+    from app.services.clickup_service import explain_error
+
+    assert "SAME ClickUp account" in explain_error(401, '{"err":"Team not authorized","ECODE":"OAUTH_027"}')
+    assert "/v/li/" in explain_error(404, '{"err":"List not found","ECODE":"OAUTH_055"}')
+    assert "token is invalid" in explain_error(401, '{"err":"Token invalid","ECODE":"OAUTH_017"}')
+
+
+def test_create_ticket_returns_clickup_reason(client, auth_as_admin, change_list, monkeypatch):
+    async def fail(**kwargs):
+        clickup_service.last_error = "ClickUp says this token's account is not a member of the workspace"
+        return None
+
+    monkeypatch.setattr(clickup_service, "create_task", fail)
+    r = client.post("/api/v1/integrations/clickup/change-requests", headers=H, json={"prompt": "Make the hero button green"})
+    assert r.status_code == 502 and "not a member of the workspace" in r.json()["detail"]
+
+
+def test_list_reports_problem_when_clickup_refuses(client, auth_as_admin, change_list, monkeypatch):
+    async def empty(list_id, limit=20):
+        clickup_service.last_error = "ClickUp cannot find a list with the id"
+        return []
+
+    monkeypatch.setattr(clickup_service, "list_tasks", empty)
+    r = client.get("/api/v1/integrations/clickup/change-requests", headers=H)
+    assert r.status_code == 200 and "cannot find a list" in r.json()["problem"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_falls_back_when_model_is_retired(monkeypatch):
+    from app.services.gemini_models import candidates, generate
+
+    seen = []
+
+    def handler(request: httpx.Request):
+        seen.append(request.url.path)
+        if "gemini-2.5-flash:" in request.url.path:
+            return httpx.Response(404, json={"error": {"message": "no longer available"}})
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        resp = await generate(c, "key", "gemini-2.5-flash", {"contents": []})
+    assert resp.status_code == 200 and seen[0].endswith("gemini-2.5-flash:generateContent")
+    assert seen[1].endswith("gemini-3.5-flash-lite:generateContent")
+    assert candidates("gemini-3.5-flash-lite")[0] == "gemini-3.5-flash-lite"
+
+
+@pytest.mark.asyncio
+async def test_ticket_writer_sends_no_deprecated_temperature(monkeypatch):
+    import json as _json
+
+    from app.services import change_ticket_writer as w
+
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("AI_API_KEY", "k")
+    get_settings.cache_clear()
+    captured = {}
+
+    def handler(request: httpx.Request):
+        captured["body"] = _json.loads(request.content)
+        text = _json.dumps({"title": "Colour the footer line", "description": "**Page:** footer\n\n### What to change\nx", "blocked": False})
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(w.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    try:
+        out = await w.write_ticket("Change the footer line colour to coffee", "(footer)")
+    finally:
+        get_settings.cache_clear()
+    assert out["source"] == "gemini" and out["title"] == "Colour the footer line"
+    assert "temperature" not in captured["body"]["generationConfig"]
+
+
+# ----------------------------- GitHub diagnosis -----------------------------
+
+def _gh(monkeypatch, routes, repo="me/texttech-frontend", token="github_pat_x"):
+    from app.services.github_dispatch import GitHubDispatchService
+    import app.services.github_dispatch as gd
+
+    def handler(request: httpx.Request):
+        key = (request.method, request.url.path)
+        for (m, suffix), resp in routes.items():
+            if request.method == m and request.url.path.endswith(suffix):
+                return resp
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(gd.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("GITHUB_DISPATCH_TOKEN", token)
+    monkeypatch.setenv("GITHUB_FRONTEND_REPO", repo)
+    get_settings.cache_clear()
+    return GitHubDispatchService()
+
+
+@pytest.mark.asyncio
+async def test_github_404_explains_repo_or_token_access(monkeypatch):
+    svc = _gh(monkeypatch, {})  # every URL -> 404, like a repo the token cannot see
+    try:
+        ok = await svc.dispatch_change_request(task_id="a1", name="n", description="d", url="u")
+    finally:
+        get_settings.cache_clear()
+    assert ok is False
+    assert "does not exist OR this token has no access" in svc.last_error and "Resource owner" in svc.last_error
+
+
+@pytest.mark.asyncio
+async def test_github_bad_repo_format_is_caught(monkeypatch):
+    svc = _gh(monkeypatch, {}, repo="https://github.com/me/texttech-frontend.git")
+    try:
+        report = await svc.diagnose()
+    finally:
+        get_settings.cache_clear()
+    assert report["ok"] is False and "OWNER/REPO" in report["message"]
+
+
+@pytest.mark.asyncio
+async def test_github_missing_workflow_file_is_reported(monkeypatch):
+    svc = _gh(monkeypatch, {
+        ("GET", "/repos/me/texttech-frontend"): httpx.Response(200, json={"default_branch": "main", "permissions": {"push": True}}),
+    })
+    try:
+        report = await svc.diagnose()
+    finally:
+        get_settings.cache_clear()
+    assert report["ok"] is False and "ai-change.yml" in report["message"] and ".github folder" in report["message"]
+
+
+@pytest.mark.asyncio
+async def test_github_all_good_then_dispatch_204(monkeypatch):
+    svc = _gh(monkeypatch, {
+        ("GET", "/repos/me/texttech-frontend"): httpx.Response(200, json={"default_branch": "main", "permissions": {"push": True}}),
+        ("GET", "/.github/workflows/ai-change.yml"): httpx.Response(200, json={"name": "ai-change.yml"}),
+        ("POST", "/dispatches"): httpx.Response(204),
+    })
+    try:
+        assert (await svc.diagnose())["ok"] is True
+        assert await svc.dispatch_change_request(task_id="a1", name="n", description="d", url="u") is True
+    finally:
+        get_settings.cache_clear()
+
+
+def test_start_failure_returns_reason_and_comments(client, auth_as_admin, change_list, monkeypatch):
+    async def fail(**kw):
+        github_dispatch.last_error = "GitHub says 'me/x' does not exist OR this token has no access to it."
+        return False
+
+    monkeypatch.setattr(github_dispatch, "dispatch_change_request", fail)
+    r = client.post("/api/v1/integrations/clickup/change-requests/86abc/start", headers=H)
+    assert r.status_code == 200
+    assert r.json()["outcome"] == "dispatch-failed" and "no access" in r.json()["problem"]
+    comment = clickup_service.add_comment.await_args_list[-1].args[1]
+    assert "no access" in comment and "Start AI" in comment
+
+
+# ---- ClickUp lists that only have the default statuses (400 ITEM_114 "Status does not exist") ----
+@pytest.fixture
+def real_set_status(monkeypatch):
+    monkeypatch.setenv("CLICKUP_API_TOKEN", "pk_test")
+    monkeypatch.setenv("CLICKUP_CHANGE_LIST_ID", "901")
+    get_settings.cache_clear()
+    calls = []
+
+    def make(list_statuses):
+        async def fake_request(method, path, json=None):
+            calls.append((method, path, json))
+            if method == "GET" and path == "/list/901":
+                return {"statuses": [{"status": s} for s in list_statuses]}
+            return {}
+
+        monkeypatch.setattr(clickup_service, "_request", fake_request)
+        return calls
+
+    yield make
+    get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_status_falls_back_to_default_clickup_statuses(real_set_status):
+    calls = real_set_status(["to do", "in progress", "complete"])
+    assert await clickup_service.set_status("t1", "ai working") is True
+    assert await clickup_service.set_status("t1", "in review") is True
+    assert await clickup_service.set_status("t1", "deployed") is True
+    puts = [c[2]["status"] for c in calls if c[0] == "PUT"]
+    assert puts == ["in progress", "in progress", "complete"]
+
+
+@pytest.mark.asyncio
+async def test_status_uses_exact_custom_status_when_present(real_set_status):
+    calls = real_set_status(["TO DO", "APPROVED FOR AI", "AI WORKING", "IN REVIEW", "DEPLOYED", "AI FAILED"])
+    assert await clickup_service.set_status("t1", "ai working") is True
+    assert [c[2]["status"] for c in calls if c[0] == "PUT"] == ["ai working"]
+
+
+@pytest.mark.asyncio
+async def test_status_with_no_match_is_skipped_not_fatal(real_set_status):
+    calls = real_set_status(["backlog", "shipped"])
+    assert await clickup_service.set_status("t1", "ai working") is False
+    assert not [c for c in calls if c[0] == "PUT"]
+    assert "Edit statuses" in clickup_service.last_error
+
+
+def test_explain_item_114():
+    from app.services.clickup_service import explain_error
+
+    assert "Edit statuses" in explain_error(400, '{"err":"Status does not exist","ECODE":"ITEM_114"}')
