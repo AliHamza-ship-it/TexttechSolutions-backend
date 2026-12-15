@@ -54,7 +54,7 @@ Every file in `texttech-backend` is explained below so anyone on the team can un
 - **`app/services/email_templates.py`**: Builds branded plain-text and HTML email notifications with safe HTML escaping.
 - **`app/services/smtp_service.py`**: Connects directly to your configured SMTP server using `aiosmtplib` to deliver contact alerts, project receipts, and newsletter confirmation links. Uses SMTP exclusively.
 - **`app/services/supabase_service.py`**: Wraps Supabase Auth REST API endpoints for user signup, password login, token refresh, logout, OTP verification, and password recovery.
-- **`app/services/genie_service.py`**: Powers Text Tech Genie by matching visitor questions against verified company facts first, with optional Gemini API fallback using strict brand guardrails.
+- **`app/services/genie_service.py`**: Powers Text Tech Genie by matching visitor questions against verified company facts first, with optional Groq API fallback using strict brand guardrails.
 
 ## HTTP Routes & App Factory (`app/api/`, `app/app.py`)
 

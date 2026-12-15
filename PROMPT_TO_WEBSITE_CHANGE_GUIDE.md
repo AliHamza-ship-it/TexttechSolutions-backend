@@ -5,7 +5,7 @@
 
 ```
 Admin prompt box (/admin/ → Website Changes)
-   │  1. Draft ticket   → Gemini rewrites your prompt into a precise ticket (page, what, acceptance criteria). You can edit it.
+   │  1. Draft ticket   → Groq rewrites your prompt into a precise ticket (page, what, acceptance criteria). You can edit it.
    │  2. Create ticket  → task appears in ClickUp list "Website Change Requests" (status TO DO)
    ▼
 Approve it:  tick "Start the AI now"  OR  press "Start AI" in the table  OR  set status APPROVED FOR AI in ClickUp
@@ -77,14 +77,14 @@ Do the parts in order. Part 0 is the login/sign-up setup, because the Admin page
 6. Test the ClickUp part alone: type a prompt → **1. Draft ticket** → **2. Create ClickUp ticket** (leave "Start the AI now" unticked).
    The ticket appears in ClickUp in **TO DO** with tags `website-change`, `from-prompt` and a `page-...` tag.
 
-## Part 2 — Better drafts with Gemini (2 minutes, optional but recommended)
+## Part 2 — Better drafts with Groq (2 minutes, optional but recommended)
 
-1. Go to **aistudio.google.com** → **Get API key** → **Create API key** → copy.
+1. Go to **console.groq.com** → **API Keys** → **Create API Key** → copy (it starts with `gsk_`).
 2. In `texttech-backend/.env`:
    ```
-   AI_PROVIDER=gemini
-   AI_API_KEY=your-gemini-key
-   AI_MODEL=gemini-3.5-flash-lite
+   AI_PROVIDER=groq
+   AI_API_KEY=your-groq-key
+   AI_MODEL=openai/gpt-oss-120b
    ```
 3. Restart the backend. **1. Draft ticket** now shows "(written by AI, edit freely)" and a structured ticket.
    Without a key you get a plain template draft — still works.
@@ -111,15 +111,18 @@ After deploying, update Supabase **Authentication → URL Configuration**: Site 
    GITHUB_DISPATCH_TOKEN=github_pat_...
    GITHUB_FRONTEND_REPO=YOUR_GITHUB_USER/texttech-frontend
    CI_CALLBACK_SECRET=<long random string>
-   AI_PROVIDER=gemini
-   AI_API_KEY=<gemini key>
+   AI_PROVIDER=groq
+   AI_API_KEY=<groq key>
+   AI_MODEL=openai/gpt-oss-120b
    ```
    Random string: `python -c "import secrets;print(secrets.token_urlsafe(40))"`
 4. **GitHub → texttech-frontend → Settings:**
    - **Secrets and variables → Actions → Secrets → New repository secret:**
-     `GEMINI_API_KEY` = your Gemini key; `BACKEND_CALLBACK_SECRET` = the same string as `CI_CALLBACK_SECRET`.
+     `GROQ_API_KEY` = your Groq key; `BACKEND_CALLBACK_SECRET` = the same string as `CI_CALLBACK_SECRET`.
+     (If you used Gemini before: open the secret `GEMINI_API_KEY` → **Remove secret**. Nothing uses it any more.)
    - **Secrets and variables → Actions → Variables → New repository variable:**
-     `BACKEND_URL` = `https://YOUR-BACKEND` (no trailing slash); `AI_TOOL` = `gemini`.
+     `BACKEND_URL` = `https://YOUR-BACKEND` (no trailing slash). Optional: `GROQ_MODEL` (default `openai/gpt-oss-120b`).
+     The old `AI_TOOL` variable is not used any more and can be deleted.
    - **Actions → General → Workflow permissions:** tick **Allow GitHub Actions to create and approve pull requests** → **Save**.
    - **Branches → Add branch protection rule** (or **Rulesets**) for `main`: **Require a pull request before merging** and **Require status checks to pass** → add the check **checks**.
 5. Open `https://YOUR-SITE/admin/ → Website Changes`. No yellow "AI can't start" bar = everything is connected.
@@ -141,7 +144,7 @@ After deploying, update Supabase **Authentication → URL Configuration**: Site 
 | Red bar "ClickUp is not connected" | `CLICKUP_API_TOKEN` or `CLICKUP_CHANGE_LIST_ID` missing on the backend; restart after editing `.env`. |
 | "ClickUp rejected the ticket" | Wrong token or list id. Backend log line starts with `ClickUp POST`: 401 = token, 404 = list id. |
 | Ticket stays TO DO after "Start AI" | `GITHUB_DISPATCH_TOKEN` / `GITHUB_FRONTEND_REPO` wrong. The ClickUp ticket gets a comment "GitHub dispatch failed". |
-| Ticket goes AI FAILED | Open the run link in the ticket comment (GitHub → Actions). Usually a missing `GEMINI_API_KEY` secret or a vague ticket. |
+| Ticket goes AI FAILED | Open the run link in the ticket comment (GitHub → Actions). Usually a missing or wrong `GROQ_API_KEY` secret, a Groq rate limit, or a vague ticket. |
 | Status never changes to IN REVIEW | `BACKEND_URL` variable or `BACKEND_CALLBACK_SECRET` secret in GitHub doesn't match the backend. |
 | "This touches protected code" | The request was about login/API/CI/secrets. The AI is not allowed there; make that change yourself. |
 
@@ -154,9 +157,16 @@ the login / register / verify-email / reset-password / forgot-password / account
 Open **/admin/ → Website Changes → Check GitHub**. It tests, in order: the token is set, `GITHUB_FRONTEND_REPO` is spelled `OWNER/REPO`, GitHub accepts the token, the token can see the repo, the token can write, and `.github/workflows/ai-change.yml` exists on the default branch. The first line marked ✗ tells you what to fix.
 After fixing, press **Start AI** next to the ticket (or set the ticket to APPROVED FOR AI in ClickUp again).
 
-### The AI run failed with "Process completed with exit code 55"
-Gemini CLI refused to start because it did not trust the folder (exit code 55 = untrusted workspace). The workflow now sets
-`GEMINI_CLI_TRUST_WORKSPACE: "true"` for that step. Make sure `.github/workflows/ai-change.yml` in your frontend repo has that line, push, then press **Start AI** again.
+### The AI run failed with "Permission denied ... exit code 126" on `scripts/check-ai-diff.sh`
+The script was committed without the executable flag (Windows never sets it). The workflow now runs it as `bash scripts/check-ai-diff.sh`, which works either way.
+To also fix the flag in git: `git update-index --chmod=+x scripts/check-ai-diff.sh`, commit, push.
+
+### The AI run failed in "Run Groq editor"
+Open the run → job **edit** → step **Run Groq editor**. The last red line says why:
+- `Groq rejected the API key (HTTP 401)` → the `GROQ_API_KEY` secret is wrong or missing (repo → Settings → Secrets and variables → Actions → Secrets).
+- `Groq rate limit` → the free Groq plan allows about 8,000 tokens per minute and 200,000 per day for `openai/gpt-oss-120b`. The editor waits and retries by itself; if the daily limit is used up, press **Retry AI** tomorrow or move to a paid plan (then add the variables `GROQ_TPM_LIMIT=0` and `AI_CONTEXT_CHARS=40000`).
+- `The model could not produce a valid edit` → the ticket was too vague. Name the page and quote the exact current text, then press **Retry AI**.
+- `Blocked` / `No change needed` → the ticket asked for something outside `src/` or the page already looks like that. The ClickUp ticket gets the reason.
 
 ### Backend log: `ClickUp PUT /task/... -> 400 ... Status does not exist (ITEM_114)`
 Your ClickUp list does not have the status the website tried to set (for example AI WORKING). The backend now looks at the statuses the list really has and uses

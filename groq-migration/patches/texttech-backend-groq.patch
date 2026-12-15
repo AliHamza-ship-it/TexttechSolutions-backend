@@ -1,0 +1,402 @@
+diff --git a/.env.example b/.env.example
+index c6236d7..309ada6 100644
+--- a/.env.example
++++ b/.env.example
+@@ -24,9 +24,9 @@ SMTP_USE_TLS=true
+ SMTP_USE_SSL=false
+ ADMIN_NOTIFICATION_EMAIL=admin@texttechsolutions.com
+ 
+-AI_PROVIDER=gemini
++AI_PROVIDER=groq
+ AI_API_KEY=
+-AI_MODEL=gemini-2.5-flash
++AI_MODEL=openai/gpt-oss-120b
+ 
+ DATABASE_URL=postgresql://postgres:password@db.your-project-ref.supabase.co:5432/postgres
+ 
+diff --git a/app/api/v1/clickup.py b/app/api/v1/clickup.py
+index 8f2e048..cddf621 100644
+--- a/app/api/v1/clickup.py
++++ b/app/api/v1/clickup.py
+@@ -20,6 +20,7 @@ from app.services.clickup_service import (
+     clickup_service,
+ )
+ from app.services.github_dispatch import github_dispatch
++from app.services.groq_client import groq_enabled
+ 
+ logger = logging.getLogger("texttech.clickup")
+ router = APIRouter(prefix="/integrations/clickup", tags=["ClickUp"])
+@@ -35,7 +36,7 @@ async def clickup_status(_: RequestAuthContext = Depends(get_current_admin)):
+         "assignees": s.clickup_assignees,
+         "change_pipeline_enabled": s.change_pipeline_enabled,
+         "change_list_id": s.CLICKUP_CHANGE_LIST_ID,
+-        "ai_ticket_writer": bool(s.AI_PROVIDER == "gemini" and s.AI_API_KEY),
++        "ai_ticket_writer": groq_enabled(s),
+     }
+ 
+ 
+diff --git a/app/services/change_ticket_writer.py b/app/services/change_ticket_writer.py
+index 0805c28..bcdad62 100644
+--- a/app/services/change_ticket_writer.py
++++ b/app/services/change_ticket_writer.py
+@@ -1,7 +1,7 @@
+ """Turns a short admin prompt ("make the hero button green on the home page") into a precise ClickUp ticket.
+ 
+ The ticket is what the GitHub AI agent later reads, so it must say WHICH page, WHAT to change, and how to check it.
+-Uses Gemini when AI_PROVIDER=gemini and AI_API_KEY are set; otherwise a plain template (still works, less polished).
++Uses Groq when AI_PROVIDER=groq and AI_API_KEY are set; otherwise a plain template (still works, less polished).
+ Never raises: on any AI problem the template is used.
+ """
+ from __future__ import annotations
+@@ -11,9 +11,7 @@ import logging
+ import re
+ from typing import Any
+ 
+-import httpx
+-
+-from app.core.config import get_settings
++from app.services.groq_client import groq_chat, groq_enabled
+ 
+ logger = logging.getLogger("texttech.ticket")
+ 
+@@ -49,30 +47,24 @@ def _template(prompt: str, page: str) -> dict[str, Any]:
+ 
+ 
+ async def write_ticket(prompt: str, page: str = "") -> dict[str, Any]:
+-    s = get_settings()
+-    if not (s.AI_PROVIDER == "gemini" and s.AI_API_KEY):
++    if not groq_enabled():
+         return _template(prompt, page)
+     user_msg = f"{SITE_MAP}\n\nPage chosen by the admin: {page or '(none)'}\n\nAdmin request:\n\"\"\"\n{prompt.strip()}\n\"\"\""
+-    body = {
+-        "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
+-        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+-        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json", "maxOutputTokens": 1500},
+-    }
+-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{s.AI_MODEL}:generateContent"
++    text = await groq_chat(
++        [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user_msg}],
++        json_mode=True,
++        max_tokens=2500,
++    )
++    if not text:
++        return _template(prompt, page)
+     try:
+-        async with httpx.AsyncClient(timeout=25.0) as client:
+-            resp = await client.post(url, params={"key": s.AI_API_KEY}, json=body)
+-        if resp.status_code >= 400:
+-            logger.warning("Gemini ticket writer -> %s %s", resp.status_code, resp.text[:200])
+-            return _template(prompt, page)
+-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+         data = json.loads(text)
+         title = str(data.get("title") or "").strip()[:120]
+         description = str(data.get("description") or "").strip()
+         if not title or not description:
+             return _template(prompt, page)
+         description += "\n\n---\n**Original request:**\n> " + prompt.strip().replace("\n", "\n> ")
+-        return {"title": title, "description": description[:7000], "blocked": bool(data.get("blocked")), "source": "gemini"}
+-    except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError) as exc:
+-        logger.warning("Gemini ticket writer failed, using template: %s", exc)
++        return {"title": title, "description": description[:7000], "blocked": bool(data.get("blocked")), "source": "groq"}
++    except (ValueError, TypeError, AttributeError) as exc:
++        logger.warning("Groq ticket writer returned unusable JSON, using template: %s", exc)
+         return _template(prompt, page)
+diff --git a/app/services/genie_service.py b/app/services/genie_service.py
+index 95e15d5..b0e31c4 100644
+--- a/app/services/genie_service.py
++++ b/app/services/genie_service.py
+@@ -2,9 +2,7 @@ import html
+ import re
+ from typing import Any
+ 
+-import httpx
+-
+-from app.core.config import get_settings
++from app.services.groq_client import groq_chat, groq_enabled
+ 
+ VERIFIED_KB: list[dict[str, Any]] = [
+     {
+@@ -111,45 +109,28 @@ async def answer_genie_question(message: str) -> dict[str, Any]:
+             "source": "verified-kb",
+         }
+ 
+-    settings = get_settings()
+-    if settings.AI_PROVIDER == "gemini" and settings.AI_API_KEY:
+-        try:
+-            system_prompt = (
+-                "You are Text Tech Genie, the official assistant for Text Tech Ai innovations (Karachi, Pakistan). "
+-                "Answer ONLY using verified facts: 200+ delivered projects; 4 services (Digital Business Solutions, "
+-                "AI & Business Automation, Language AI & NLP for Sindhi/Urdu/Punjabi/Saraiki/Dhatki, Custom Software); "
+-                "5 products (PetroA petrol station software, MartBook Ledger grocery POS & double-entry accounting, "
+-                "AN1 CRM in development, Twinly Chrome extension in private beta, Extracto Google Maps CSV extractor); "
+-                "Founder Aakash Kumar Missrani; Contact +92 305 3492108 / admin@texttechsolutions.com. "
+-                "Never invent pricing, client names, or unverified claims. Keep reply concise in 2-3 sentences."
+-            )
+-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.AI_MODEL}:generateContent"
+-            async with httpx.AsyncClient(timeout=12.0) as client:
+-                resp = await client.post(
+-                    url,
+-                    params={"key": settings.AI_API_KEY},
+-                    json={
+-                        "contents": [{"parts": [{"text": f"{system_prompt}\n\nVisitor question: {message}"}]}],
+-                    },
+-                )
+-            if resp.status_code == 200:
+-                data = resp.json()
+-                text = (
+-                    data.get("candidates", [{}])[0]
+-                    .get("content", {})
+-                    .get("parts", [{}])[0]
+-                    .get("text", "")
+-                    .strip()
+-                )
+-                if text:
+-                    return {
+-                        "reply_html": f"<p>{html.escape(text)}</p>",
+-                        "chips": ["Our services", "Products", "Start a project"],
+-                        "show_whatsapp": True,
+-                        "source": "gemini-grounded",
+-                    }
+-        except Exception:
+-            pass
++    if groq_enabled():
++        system_prompt = (
++            "You are Text Tech Genie, the official assistant for Text Tech Ai innovations (Karachi, Pakistan). "
++            "Answer ONLY using verified facts: 200+ delivered projects; 4 services (Digital Business Solutions, "
++            "AI & Business Automation, Language AI & NLP for Sindhi/Urdu/Punjabi/Saraiki/Dhatki, Custom Software); "
++            "5 products (PetroA petrol station software, MartBook Ledger grocery POS & double-entry accounting, "
++            "AN1 CRM in development, Twinly Chrome extension in private beta, Extracto Google Maps CSV extractor); "
++            "Founder Aakash Kumar Missrani; Contact +92 305 3492108 / admin@texttechsolutions.com. "
++            "Never invent pricing, client names, or unverified claims. Keep reply concise in 2-3 sentences."
++        )
++        text = await groq_chat(
++            [{"role": "system", "content": system_prompt}, {"role": "user", "content": f"Visitor question: {message}"}],
++            max_tokens=700,
++            timeout=12.0,
++        )
++        if text:
++            return {
++                "reply_html": f"<p>{html.escape(text)}</p>",
++                "chips": ["Our services", "Products", "Start a project"],
++                "show_whatsapp": True,
++                "source": "groq-grounded",
++            }
+ 
+     return {
+         "reply_html": "<p>I can help with questions about Text Tech Ai innovations' services, software products, regional language AI, or starting a project. For specific project details, please chat with our team on WhatsApp.</p>",
+diff --git a/app/services/groq_client.py b/app/services/groq_client.py
+new file mode 100644
+index 0000000..44d4421
+--- /dev/null
++++ b/app/services/groq_client.py
+@@ -0,0 +1,64 @@
++"""Tiny Groq client (OpenAI-compatible chat completions) shared by the ticket writer and the Genie assistant.
++
++Enabled when AI_PROVIDER=groq and AI_API_KEY is set. Model comes from AI_MODEL (default openai/gpt-oss-120b).
++Never raises: on any problem it logs a warning and returns None so callers fall back to their non-AI behaviour.
++"""
++from __future__ import annotations
++
++import logging
++from typing import Any
++
++import httpx
++
++from app.core.config import Settings, get_settings
++
++logger = logging.getLogger("texttech.groq")
++
++GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
++
++
++def groq_enabled(settings: Settings | None = None) -> bool:
++    s = settings or get_settings()
++    return s.AI_PROVIDER.strip().lower() == "groq" and bool(s.AI_API_KEY)
++
++
++async def groq_chat(
++    messages: list[dict[str, str]],
++    *,
++    json_mode: bool = False,
++    max_tokens: int = 1200,
++    timeout: float = 25.0,
++    settings: Settings | None = None,
++) -> str | None:
++    """Returns the assistant text, or None if Groq is not configured or the call failed."""
++    s = settings or get_settings()
++    if not groq_enabled(s):
++        return None
++    body: dict[str, Any] = {
++        "model": s.AI_MODEL,
++        "messages": messages,
++        "temperature": 0.2,
++        # gpt-oss models spend part of this budget on reasoning, so keep it generous.
++        "max_completion_tokens": max_tokens,
++    }
++    if json_mode:
++        body["response_format"] = {"type": "json_object"}
++    if s.AI_MODEL.startswith("openai/gpt-oss"):
++        body["reasoning_effort"] = "low"
++    headers = {"Authorization": f"Bearer {s.AI_API_KEY}", "Content-Type": "application/json"}
++    try:
++        async with httpx.AsyncClient(timeout=timeout) as client:
++            resp = await client.post(GROQ_CHAT_URL, json=body, headers=headers)
++    except httpx.HTTPError as exc:
++        logger.warning("Groq request failed: %s", exc)
++        return None
++    if resp.status_code >= 400:
++        # 401 = bad key, 404/400 = model name wrong, 429 = rate limit (free plan is small), 413 = request too large.
++        logger.warning("Groq -> %s %s", resp.status_code, resp.text[:200])
++        return None
++    try:
++        text = resp.json()["choices"][0]["message"]["content"]
++    except (KeyError, IndexError, ValueError, TypeError) as exc:
++        logger.warning("Groq returned an unexpected body: %s", exc)
++        return None
++    return (text or "").strip() or None
+diff --git a/tests/test_change_requests_and_auth_fixes.py b/tests/test_change_requests_and_auth_fixes.py
+index 1ff3066..2c3c519 100644
+--- a/tests/test_change_requests_and_auth_fixes.py
++++ b/tests/test_change_requests_and_auth_fixes.py
+@@ -192,7 +192,7 @@ def test_db_error_explains_fix_outside_production():
+     assert "006_fix_permissions.sql" in exc.detail and "is_admin" in exc.detail
+ 
+ 
+-# ----------------------------- ClickUp error explanations + Gemini fallback -----------------------------
++# ----------------------------- ClickUp error explanations + Groq AI helpers -----------------------------
+ 
+ def test_explain_error_names_the_fix():
+     from app.services.clickup_service import explain_error
+@@ -222,49 +222,108 @@ def test_list_reports_problem_when_clickup_refuses(client, auth_as_admin, change
+     assert r.status_code == 200 and "cannot find a list" in r.json()["problem"]
+ 
+ 
++def _groq_env(monkeypatch):
++    monkeypatch.setenv("AI_PROVIDER", "groq")
++    monkeypatch.setenv("AI_API_KEY", "gsk_test")
++    monkeypatch.setenv("AI_MODEL", "openai/gpt-oss-120b")
++    get_settings.cache_clear()
++
++
++def _patch_httpx(monkeypatch, handler):
++    real = httpx.AsyncClient
++    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
++
++
+ @pytest.mark.asyncio
+-async def test_gemini_falls_back_when_model_is_retired(monkeypatch):
+-    from app.services.gemini_models import candidates, generate
++async def test_groq_client_sends_openai_style_request(monkeypatch):
++    import json as _json
+ 
+-    seen = []
++    from app.services.groq_client import groq_chat
++
++    _groq_env(monkeypatch)
++    seen = {}
+ 
+     def handler(request: httpx.Request):
+-        seen.append(request.url.path)
+-        if "gemini-2.5-flash:" in request.url.path:
+-            return httpx.Response(404, json={"error": {"message": "no longer available"}})
+-        return httpx.Response(200, json={"ok": True})
++        seen["url"] = str(request.url)
++        seen["auth"] = request.headers["authorization"]
++        seen["body"] = _json.loads(request.content)
++        return httpx.Response(200, json={"choices": [{"message": {"content": " hello "}}]})
+ 
+-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+-        resp = await generate(c, "key", "gemini-2.5-flash", {"contents": []})
+-    assert resp.status_code == 200 and seen[0].endswith("gemini-2.5-flash:generateContent")
+-    assert seen[1].endswith("gemini-3.5-flash-lite:generateContent")
+-    assert candidates("gemini-3.5-flash-lite")[0] == "gemini-3.5-flash-lite"
++    _patch_httpx(monkeypatch, handler)
++    try:
++        text = await groq_chat([{"role": "user", "content": "hi"}], json_mode=True)
++    finally:
++        get_settings.cache_clear()
++    assert text == "hello"
++    assert seen["url"] == "https://api.groq.com/openai/v1/chat/completions"
++    assert seen["auth"] == "Bearer gsk_test"
++    assert seen["body"]["model"] == "openai/gpt-oss-120b"
++    assert seen["body"]["response_format"] == {"type": "json_object"}
++    assert "generationConfig" not in seen["body"]
++
++
++@pytest.mark.asyncio
++async def test_groq_client_returns_none_on_rate_limit_or_when_disabled(monkeypatch):
++    from app.services.groq_client import groq_chat, groq_enabled
++
++    _groq_env(monkeypatch)
++    _patch_httpx(monkeypatch, lambda request: httpx.Response(429, json={"error": {"message": "rate limit"}}))
++    try:
++        assert await groq_chat([{"role": "user", "content": "hi"}]) is None
++        monkeypatch.setenv("AI_PROVIDER", "kb")
++        get_settings.cache_clear()
++        assert groq_enabled() is False
++        assert await groq_chat([{"role": "user", "content": "hi"}]) is None
++    finally:
++        get_settings.cache_clear()
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_ticket_writer_sends_no_deprecated_temperature(monkeypatch):
++async def test_ticket_writer_uses_groq(monkeypatch):
+     import json as _json
+ 
+     from app.services import change_ticket_writer as w
+ 
+-    monkeypatch.setenv("AI_PROVIDER", "gemini")
+-    monkeypatch.setenv("AI_API_KEY", "k")
+-    get_settings.cache_clear()
+-    captured = {}
++    _groq_env(monkeypatch)
+ 
+     def handler(request: httpx.Request):
+-        captured["body"] = _json.loads(request.content)
+-        text = _json.dumps({"title": "Colour the footer line", "description": "**Page:** footer\n\n### What to change\nx", "blocked": False})
+-        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
++        content = _json.dumps({"title": "Colour the footer line", "description": "**Page:** footer\n\n### What to change\nx", "blocked": False})
++        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+ 
+-    real = httpx.AsyncClient
+-    monkeypatch.setattr(w.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
++    _patch_httpx(monkeypatch, handler)
+     try:
+         out = await w.write_ticket("Change the footer line colour to coffee", "(footer)")
+     finally:
+         get_settings.cache_clear()
+-    assert out["source"] == "gemini" and out["title"] == "Colour the footer line"
+-    assert "temperature" not in captured["body"]["generationConfig"]
++    assert out["source"] == "groq" and out["title"] == "Colour the footer line"
++    assert "Original request" in out["description"]
++
++
++@pytest.mark.asyncio
++async def test_ticket_writer_falls_back_to_template_when_groq_fails(monkeypatch):
++    from app.services import change_ticket_writer as w
++
++    _groq_env(monkeypatch)
++    _patch_httpx(monkeypatch, lambda request: httpx.Response(401, json={"error": {"message": "Invalid API Key"}}))
++    try:
++        out = await w.write_ticket("Make the hero button green", "/")
++    finally:
++        get_settings.cache_clear()
++    assert out["source"] == "template" and "hero button green" in out["description"]
++
++
++@pytest.mark.asyncio
++async def test_genie_falls_back_to_groq_for_unknown_questions(monkeypatch):
++    from app.services.genie_service import answer_genie_question
++
++    _groq_env(monkeypatch)
++    _patch_httpx(monkeypatch, lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "We build <software>."}}]}))
++    try:
++        out = await answer_genie_question("zxqv blorp wumble")
++    finally:
++        get_settings.cache_clear()
++    assert out["source"] == "groq-grounded"
++    assert "&lt;software&gt;" in out["reply_html"]  # model text is HTML-escaped
+ 
+ 
+ # ----------------------------- GitHub diagnosis -----------------------------

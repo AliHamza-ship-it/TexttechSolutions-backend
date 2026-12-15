@@ -39,7 +39,7 @@ This document explains what every key function and method in `texttech-backend` 
 - **`SMTPEmailService.send_email()` (`app/services/smtp_service.py`)**: Connects to the configured SMTP server via TLS/SSL using `aiosmtplib` and delivers messages without relying on any third-party proprietary email SDK.
 - **`SMTPEmailService.send_contact_notification / send_project_notification / send_newsletter_confirmation / send_newsletter_confirmed_notice()` (`app/services/smtp_service.py`)**: Formats and sends specific operational and user confirmation emails over SMTP.
 - **`SupabaseAuthClient.sign_up / sign_in_with_password / refresh_session / sign_out / send_password_reset / update_password / verify_otp_token_hash / get_user_by_token()` (`app/services/supabase_service.py`)**: Calls Supabase Auth endpoints cleanly to manage accounts, enforce email confirmation before login, refresh tokens, and complete password resets.
-- **`answer_genie_question()` (`app/services/genie_service.py`)**: Answers Text Tech Genie questions deterministically from verified company knowledge base entries, optionally calling Gemini with safe HTML escaping when `AI_PROVIDER=gemini` is enabled.
+- **`answer_genie_question()` (`app/services/genie_service.py`)**: Answers Text Tech Genie questions deterministically from verified company knowledge base entries, optionally calling Groq with safe HTML escaping when `AI_PROVIDER=groq` is enabled.
 
 ## API Endpoints (`app/api/v1/` & `app/app.py`)
 
