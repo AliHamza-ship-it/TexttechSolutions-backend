@@ -7,6 +7,7 @@ from email.utils import formataddr
 import aiosmtplib
 
 from app.core.config import Settings, get_settings
+from app.services import resend_mail
 from app.services.email_templates import render_email_template
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,8 @@ def explain_smtp_error(exc: Exception, host: str, port: int) -> str:
         return (
             f"Could not connect to {host}:{port} ({exc.__class__.__name__}: {exc}). "
             "Check SMTP_HOST/SMTP_PORT (Gmail: smtp.gmail.com, 587, TLS on, SSL off). "
-            "If those are right, the hosting provider is blocking outbound SMTP (Railway Free/Trial/Hobby plans do)."
+            "If those are right, the hosting provider is blocking outbound SMTP (Railway Free/Trial/Hobby plans do): "
+            "set RESEND_API_KEY to send over HTTPS with Resend instead."
         )
     return f"{exc.__class__.__name__}: {exc}"
 
@@ -42,13 +44,42 @@ def clean_address(value: object) -> str:
 
 
 class SMTPEmailService:
-    """Outgoing email delivery exclusively via SMTP (no third-party email SDKs)."""
+    """Outgoing email delivery: SMTP (Gmail app password etc.), or Resend over HTTPS when RESEND_API_KEY is set.
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    The class keeps its historical name because every form router imports `smtp_service`; which transport carries the
+    mail is decided by EMAIL_PROVIDER (see app/services/resend_mail.py). Recipients are identical for both transports.
+    """
+
+    def __init__(self, settings: Settings | None = None, mail: resend_mail.MailSettings | None = None) -> None:
         self._settings = settings or get_settings()
+        self._mail = mail or resend_mail.MailSettings()
+        self._resend_transport = None  # tests inject an httpx.MockTransport here
+
+    def provider(self) -> str:
+        return self._mail.provider()
 
     def is_configured(self) -> bool:
+        if self.provider() == "resend":
+            return bool(self._mail.RESEND_API_KEY.strip())
         return bool(self._settings.SMTP_HOST and self._settings.SMTP_FROM_EMAIL)
+
+    async def _send_resend(self, to_email: str, subject: str, plain_text: str, html_body: str, template_name: str, reply_to: str) -> dict[str, str]:
+        from_email = clean_address(self._mail.RESEND_FROM_EMAIL)
+        if not from_email:
+            return {"status": "failed", "reason": "RESEND_FROM_EMAIL is not a valid email address (use onboarding@resend.dev while testing)."}
+        result = await resend_mail.send_via_resend(
+            api_key=self._mail.RESEND_API_KEY,
+            sender=formataddr((self._mail.RESEND_FROM_NAME, from_email)),
+            to=to_email,
+            subject=subject,
+            text=plain_text,
+            html=html_body,
+            reply_to=reply_to,
+            transport=self._resend_transport,
+        )
+        if result["status"] != "sent":
+            logger.warning("Resend failed for %s (%s): %s", to_email, template_name, result["reason"])
+        return result
 
     async def send_email(
         self,
@@ -60,8 +91,12 @@ class SMTPEmailService:
         reply_to: str = "",
     ) -> dict[str, str]:
         if not self.is_configured():
-            logger.info("SMTP host not configured; skipping network send for %s (%s)", to_email, template_name)
-            return {"status": "skipped", "reason": "SMTP_HOST not configured"}
+            missing = "RESEND_API_KEY" if self.provider() == "resend" else "SMTP_HOST"
+            logger.info("%s not configured; skipping network send for %s (%s)", missing, to_email, template_name)
+            return {"status": "skipped", "reason": f"{missing} not configured"}
+
+        if self.provider() == "resend":
+            return await self._send_resend(to_email, subject, plain_text, html_body, template_name, reply_to)
 
         msg = EmailMessage()
         msg["Subject"] = subject
@@ -100,8 +135,8 @@ class SMTPEmailService:
     # ------------------------------------------------------------------
 
     def owner_email(self) -> str:
-        """The mailbox of the SMTP login (SMTP_USERNAME). Empty if that username is not an email address."""
-        return clean_address(self._settings.SMTP_USERNAME)
+        """The mailbox of the SMTP login (SMTP_USERNAME); OWNER_EMAIL only if that username is not an email address."""
+        return clean_address(self._settings.SMTP_USERNAME) or clean_address(self._mail.OWNER_EMAIL)
 
     async def _deliver_form(
         self,
@@ -132,7 +167,7 @@ class SMTPEmailService:
                 template_name=owner_template, reply_to=submitter,
             )))
         else:
-            logger.warning("SMTP_USERNAME is not an email address; the owner copy of %s was not sent", owner_template)
+            logger.warning("SMTP_USERNAME (or OWNER_EMAIL) is not an email address; the owner copy of %s was not sent", owner_template)
 
         # the submitter gets their own copy (skipped if they are the SMTP mailbox itself: they already received it above)
         if submitter and submitter.lower() != owner.lower():

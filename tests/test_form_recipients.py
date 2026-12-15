@@ -17,6 +17,7 @@ def sent(monkeypatch):
         messages.append(msg)
 
     monkeypatch.setattr(smtp_module.aiosmtplib, "send", fake_send)
+    monkeypatch.setattr(smtp_service._mail, "EMAIL_PROVIDER", "smtp")  # these tests exercise the SMTP transport
     s = smtp_service._settings
     monkeypatch.setattr(s, "SMTP_HOST", "smtp.example.com")
     monkeypatch.setattr(s, "SMTP_USERNAME", OWNER)
