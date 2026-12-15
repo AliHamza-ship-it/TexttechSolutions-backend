@@ -1,7 +1,6 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, status
 
 from app.api.deps import RequestAuthContext, get_optional_user
-from app.core.config import get_settings
 from app.database.repositories import repository
 from app.schemas.enquiries import ContactEnquiryRequest, EnquiryResponse
 from app.services import crm_sync
@@ -22,13 +21,8 @@ async def submit_contact_enquiry(
 
     data = payload.model_dump(exclude={"website_hp"})
     created = await repository.create_contact_enquiry(data, user_id=ctx.user.user_id if ctx else None)
-    mail_result = await smtp_service.send_contact_notification(data)
-    await repository.log_email(
-        recipient=get_settings().ADMIN_NOTIFICATION_EMAIL,
-        subject=f"[Text Tech Contact] {payload.service}",
-        template_name="contact_notification",
-        result=mail_result,
-    )
+    for delivery in await smtp_service.send_contact_notification(data):
+        await repository.log_email(**delivery)
     background.add_task(crm_sync.sync_contact, created, data)
     return EnquiryResponse(
         id=str(created.get("id", "")),
