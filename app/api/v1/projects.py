@@ -7,7 +7,7 @@ from app.schemas.enquiries import (
     ProductWaitlistRequest,
     ProjectEnquiryRequest,
 )
-from app.services import crm_sync
+from app.services import crm_sync, form_mail
 from app.services.smtp_service import smtp_service
 
 router = APIRouter(prefix="/projects", tags=["Projects & Waitlists"])
@@ -24,8 +24,7 @@ async def submit_project_enquiry(
 
     data = payload.model_dump(exclude={"website_hp"})
     created = await repository.create_project_enquiry(data, user_id=ctx.user.user_id if ctx else None)
-    for delivery in await smtp_service.send_project_notification(data):
-        await repository.log_email(**delivery)
+    background.add_task(form_mail.send_and_log, smtp_service.send_project_notification, data)
     background.add_task(crm_sync.sync_project, created, data)
     return EnquiryResponse(
         id=str(created.get("id", "")),
@@ -45,8 +44,7 @@ async def submit_product_waitlist(
 
     data = payload.model_dump(exclude={"website_hp"})
     created = await repository.create_waitlist_request(data, user_id=ctx.user.user_id if ctx else None)
-    for delivery in await smtp_service.send_waitlist_notification(data):
-        await repository.log_email(**delivery)
+    background.add_task(form_mail.send_and_log, smtp_service.send_waitlist_notification, data)
     background.add_task(crm_sync.sync_waitlist, created, data)
     return EnquiryResponse(
         id=str(created.get("id", "")),

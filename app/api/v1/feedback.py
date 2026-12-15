@@ -3,7 +3,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, status
 from app.api.deps import RequestAuthContext, get_optional_user
 from app.database.repositories import repository
 from app.schemas.enquiries import EnquiryResponse, FeedbackSubmissionRequest
-from app.services import crm_sync
+from app.services import crm_sync, form_mail
 from app.services.smtp_service import smtp_service
 
 router = APIRouter(prefix="/feedback", tags=["Feedback"])
@@ -20,8 +20,7 @@ async def submit_feedback(
 
     data = payload.model_dump(exclude={"website_hp"})
     created = await repository.create_feedback(data, user_id=ctx.user.user_id if ctx else None)
-    for delivery in await smtp_service.send_feedback_notification(data):
-        await repository.log_email(**delivery)
+    background.add_task(form_mail.send_and_log, smtp_service.send_feedback_notification, data)
     background.add_task(crm_sync.sync_feedback, created, data)
     return EnquiryResponse(
         id=str(created.get("id", "")),

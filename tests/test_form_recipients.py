@@ -96,3 +96,53 @@ def test_email_log_lists_the_real_recipients(client, sent):
 
     client.post("/api/v1/projects/waitlist", json=WAITLIST)
     assert sorted(r["recipient_email"] for r in memory_store.email_logs) == sorted([OWNER, "kamran@motors.pk"])
+
+
+def test_newsletter_signup_and_confirmation_reach_smtp_mailbox_and_subscriber_only(client, sent):
+    from app.database.repositories import memory_store
+
+    r = client.post("/api/v1/newsletter/subscribe", json={"email": "reader@example.com", "first_name": "Rida"})
+    assert r.status_code == 201
+    assert _recipients(sent) == sorted([OWNER, "reader@example.com"])
+    token = next(iter(memory_store.newsletter.values()))["confirmation_token"] if isinstance(memory_store.newsletter, dict) else memory_store.newsletter[0]["confirmation_token"]
+    sent.clear()
+    assert client.get(f"/api/v1/newsletter/confirm?token={token}").status_code == 200
+    assert _recipients(sent) == sorted([OWNER, "reader@example.com"])
+    assert all(COMPANY not in str(m) for m in sent)
+
+
+def test_failed_send_is_logged_with_a_readable_reason(client, monkeypatch):
+    """A refused login or a blocked port must show up in the admin email log with advice, not just 'failed'."""
+    from app.database.repositories import memory_store
+
+    s = smtp_service._settings
+    monkeypatch.setattr(s, "SMTP_HOST", "smtp.gmail.com")
+    monkeypatch.setattr(s, "SMTP_USERNAME", OWNER)
+
+    async def blocked(msg, **kwargs):
+        raise smtp_module.aiosmtplib.SMTPConnectTimeoutError("Timed out connecting to smtp.gmail.com on port 587")
+
+    monkeypatch.setattr(smtp_module.aiosmtplib, "send", blocked)
+    assert client.post("/api/v1/contact", json=CONTACT).status_code == 201  # the visitor still gets a normal answer
+    assert memory_store.email_logs and all(l["status"] == "failed" for l in memory_store.email_logs)
+    assert "blocking outbound SMTP" in smtp_module.explain_smtp_error(
+        smtp_module.aiosmtplib.SMTPConnectTimeoutError("x"), "smtp.gmail.com", 587
+    )
+    assert "app password" in smtp_module.explain_smtp_error(
+        smtp_module.aiosmtplib.SMTPAuthenticationError(535, "bad creds"), "smtp.gmail.com", 587
+    )
+
+
+def test_app_password_spaces_are_ignored(client, monkeypatch):
+    seen = {}
+
+    async def fake_send(msg, **kwargs):
+        seen.update(kwargs)
+
+    s = smtp_service._settings
+    monkeypatch.setattr(smtp_module.aiosmtplib, "send", fake_send)
+    monkeypatch.setattr(s, "SMTP_HOST", "smtp.gmail.com")
+    monkeypatch.setattr(s, "SMTP_USERNAME", OWNER)
+    monkeypatch.setattr(s, "SMTP_PASSWORD", "abcd efgh ijkl mnop")
+    client.post("/api/v1/contact", json=CONTACT)
+    assert seen["password"] == "abcdefghijklmnop"

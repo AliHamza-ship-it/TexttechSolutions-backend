@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from email.message import EmailMessage
@@ -12,6 +13,26 @@ logger = logging.getLogger(__name__)
 
 # one plain address only: no names, commas, semicolons, angle brackets or whitespace
 _ADDRESS_RE = re.compile(r"^[^@\s<>,;\"']+@[^@\s<>,;\"']+\.[^@\s<>,;\"']+$")
+
+
+def explain_smtp_error(exc: Exception, host: str, port: int) -> str:
+    """Turn an SMTP exception into a sentence a person can act on (this is what the admin email log shows)."""
+    auth = getattr(aiosmtplib, "SMTPAuthenticationError", ())
+    conn = tuple(
+        c for c in (getattr(aiosmtplib, "SMTPConnectError", None), getattr(aiosmtplib, "SMTPTimeoutError", None), TimeoutError, ConnectionError, OSError) if c
+    )
+    if auth and isinstance(exc, auth):
+        return (
+            f"{host} refused the login. Check SMTP_USERNAME (the full Gmail address) and SMTP_PASSWORD "
+            f"(the 16-character app password, not the normal Google password). Detail: {exc}"
+        )
+    if isinstance(exc, conn):
+        return (
+            f"Could not connect to {host}:{port} ({exc.__class__.__name__}: {exc}). "
+            "Check SMTP_HOST/SMTP_PORT (Gmail: smtp.gmail.com, 587, TLS on, SSL off). "
+            "If those are right, the hosting provider is blocking outbound SMTP (Railway Free/Trial/Hobby plans do)."
+        )
+    return f"{exc.__class__.__name__}: {exc}"
 
 
 def clean_address(value: object) -> str:
@@ -57,15 +78,16 @@ class SMTPEmailService:
                 hostname=self._settings.SMTP_HOST,
                 port=self._settings.SMTP_PORT,
                 username=self._settings.SMTP_USERNAME or None,
-                password=self._settings.SMTP_PASSWORD or None,
+                password=(self._settings.SMTP_PASSWORD or "").replace(" ", "") or None,
                 start_tls=self._settings.SMTP_USE_TLS and not self._settings.SMTP_USE_SSL,
                 use_tls=self._settings.SMTP_USE_SSL,
                 timeout=15,
             )
             return {"status": "sent", "reason": ""}
         except Exception as exc:
-            logger.warning("SMTP send failed for %s: %s", to_email, exc)
-            return {"status": "failed", "reason": str(exc)}
+            reason = explain_smtp_error(exc, self._settings.SMTP_HOST, self._settings.SMTP_PORT)
+            logger.warning("SMTP send failed for %s (%s): %s", to_email, template_name, reason)
+            return {"status": "failed", "reason": reason}
 
     # ------------------------------------------------------------------
     # Form submissions
@@ -95,23 +117,20 @@ class SMTPEmailService:
         ack_title: str,
         ack_intro: str,
         ack_rows: list[tuple[str, str]],
+        ack_action_label: str = "Visit Text Tech Ai innovations",
+        ack_action_url: str = "",
     ) -> list[dict]:
-        """Send the owner copy + the submitter copy. Returns one delivery record per recipient (for the email log)."""
-        records: list[dict] = []
+        """Send the owner copy + the submitter copy at the same time. Returns one record per recipient (for the email log)."""
         owner = self.owner_email()
         submitter = clean_address(submitter_email)
+        jobs: list[tuple[str, str, str, object]] = []  # (recipient, subject, template, coroutine)
 
         if owner:
             plain, html = render_email_template(title=owner_title, intro=owner_intro, rows=owner_rows)
-            result = await self.send_email(
-                to_email=owner,
-                subject=owner_subject,
-                plain_text=plain,
-                html_body=html,
-                template_name=owner_template,
-                reply_to=submitter,
-            )
-            records.append({"recipient": owner, "subject": owner_subject, "template_name": owner_template, "result": result})
+            jobs.append((owner, owner_subject, owner_template, self.send_email(
+                to_email=owner, subject=owner_subject, plain_text=plain, html_body=html,
+                template_name=owner_template, reply_to=submitter,
+            )))
         else:
             logger.warning("SMTP_USERNAME is not an email address; the owner copy of %s was not sent", owner_template)
 
@@ -121,18 +140,18 @@ class SMTPEmailService:
                 title=ack_title,
                 intro=ack_intro,
                 rows=ack_rows,
-                action_label="Visit Text Tech Ai innovations",
-                action_url=self._settings.FRONTEND_URL,
+                action_label=ack_action_label,
+                action_url=ack_action_url or self._settings.FRONTEND_URL,
             )
-            result = await self.send_email(
-                to_email=submitter,
-                subject=ack_subject,
-                plain_text=plain,
-                html_body=html,
-                template_name=ack_template,
-            )
-            records.append({"recipient": submitter, "subject": ack_subject, "template_name": ack_template, "result": result})
-        return records
+            jobs.append((submitter, ack_subject, ack_template, self.send_email(
+                to_email=submitter, subject=ack_subject, plain_text=plain, html_body=html, template_name=ack_template,
+            )))
+
+        results = await asyncio.gather(*(j[3] for j in jobs))  # type: ignore[arg-type]
+        return [
+            {"recipient": rcpt, "subject": subj, "template_name": tpl, "result": res}
+            for (rcpt, subj, tpl, _), res in zip(jobs, results)
+        ]
 
     async def send_contact_notification(self, payload: dict) -> list[dict]:
         service = str(payload.get("service", ""))
@@ -250,42 +269,41 @@ class SMTPEmailService:
             ],
         )
 
-    async def send_newsletter_confirmation(self, email: str, confirm_token: str, unsub_token: str) -> dict[str, str]:
+    async def send_newsletter_confirmation(self, email: str, confirm_token: str, unsub_token: str) -> list[dict]:
         base = self._settings.FRONTEND_URL.rstrip("/")
         confirm_url = f"{base}/newsletter/confirm?token={confirm_token}"
         unsub_url = f"{base}/newsletter/unsubscribe?token={unsub_token}"
-        plain, html = render_email_template(
-            title="Confirm your newsletter subscription",
-            intro="Please confirm your email address to receive occasional articles and product updates from Text Tech Ai innovations. No spam, unsubscribe anytime.",
-            rows=[
-                ("Email", email),
-                ("Unsubscribe link", unsub_url),
-            ],
-            action_label="Confirm Subscription",
-            action_url=confirm_url,
-        )
-        return await self.send_email(
-            to_email=email,
-            subject="Confirm your subscription — Text Tech Ai innovations",
-            plain_text=plain,
-            html_body=html,
-            template_name="newsletter_confirmation",
+        return await self._deliver_form(
+            submitter_email=email,
+            owner_subject=f"[Text Tech Newsletter] New signup (awaiting confirmation) \u2014 {email}",
+            owner_template="newsletter_signup_notification",
+            owner_title="New newsletter signup",
+            owner_intro="Someone subscribed through the newsletter form. They have been sent a confirmation link.",
+            owner_rows=[("Email", email), ("Status", "Awaiting confirmation")],
+            ack_subject="Confirm your subscription \u2014 Text Tech Ai innovations",
+            ack_template="newsletter_confirmation",
+            ack_title="Confirm your newsletter subscription",
+            ack_intro="Please confirm your email address to receive occasional articles and product updates from Text Tech Ai innovations. No spam, unsubscribe anytime.",
+            ack_rows=[("Email", email), ("Unsubscribe link", unsub_url)],
+            ack_action_label="Confirm Subscription",
+            ack_action_url=confirm_url,
         )
 
-    async def send_newsletter_confirmed_notice(self, email: str) -> dict[str, str]:
-        plain, html = render_email_template(
-            title="Subscription confirmed",
-            intro="You are now subscribed to Text Tech Ai innovations updates on AI automation, software products, and regional language AI.",
-            rows=[("Subscribed Email", email)],
-            action_label="Read the Blog",
-            action_url=f"{self._settings.FRONTEND_URL.rstrip('/')}/blog/",
-        )
-        return await self.send_email(
-            to_email=email,
-            subject="You're subscribed — Text Tech Ai innovations",
-            plain_text=plain,
-            html_body=html,
-            template_name="newsletter_welcome",
+    async def send_newsletter_confirmed_notice(self, email: str) -> list[dict]:
+        return await self._deliver_form(
+            submitter_email=email,
+            owner_subject=f"[Text Tech Newsletter] Subscription confirmed \u2014 {email}",
+            owner_template="newsletter_confirmed_notification",
+            owner_title="Newsletter subscription confirmed",
+            owner_intro="A subscriber confirmed their email address.",
+            owner_rows=[("Email", email), ("Status", "Confirmed")],
+            ack_subject="You're subscribed \u2014 Text Tech Ai innovations",
+            ack_template="newsletter_welcome",
+            ack_title="Subscription confirmed",
+            ack_intro="You are now subscribed to Text Tech Ai innovations updates on AI automation, software products, and regional language AI.",
+            ack_rows=[("Subscribed Email", email)],
+            ack_action_label="Read the Blog",
+            ack_action_url=f"{self._settings.FRONTEND_URL.rstrip('/')}/blog/",
         )
 
 
