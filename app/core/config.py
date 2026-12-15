@@ -44,7 +44,7 @@ class Settings(BaseSettings):
 
     AI_PROVIDER: str = Field(default="kb")
     AI_API_KEY: str = Field(default="")
-    AI_MODEL: str = Field(default="gemini-2.5-flash")
+    AI_MODEL: str = Field(default="openai/gpt-oss-120b")
 
     DATABASE_URL: str = Field(default="")
 
