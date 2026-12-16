@@ -1,3 +1,7 @@
+import asyncio
+import hashlib
+import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -6,6 +10,8 @@ from fastapi import HTTPException, status
 
 from app.database.client import db_client
 from app.database.seed_data import DEFAULT_BLOG_POSTS
+
+logger = logging.getLogger("texttech.db")
 
 
 # Verified fallback catalog used when running standalone unit tests without a live DB
@@ -141,6 +147,35 @@ class MemoryStore:
 
 memory_store = MemoryStore()
 
+# --- per-session profile/role cache -------------------------------------------------------------------------------
+# Every protected request used to run two Supabase queries (profile + role), one after the other. The admin dashboard
+# fires several requests at once at login, so that was a lot of repeated work. The result is now remembered for a short
+# time per (user, token) and concurrent requests share one lookup. A role change or profile edit clears it at once.
+_AUTH_TTL_SECONDS = 30.0
+_auth_cache: dict[tuple[str, str], tuple[float, tuple[dict[str, Any] | None, str]]] = {}
+_auth_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _auth_key(user_id: str, user_jwt: str | None) -> tuple[str, str]:
+    return user_id, hashlib.sha256((user_jwt or "").encode()).hexdigest()[:20]
+
+
+def invalidate_auth_cache(user_id: str) -> None:
+    for key in [k for k in _auth_cache if k[0] == user_id]:
+        _auth_cache.pop(key, None)
+
+
+def _prune_auth_cache() -> None:
+    if len(_auth_cache) < 500:
+        return
+    now = time.monotonic()
+    for key in [k for k, (exp, _) in _auth_cache.items() if exp <= now]:
+        _auth_cache.pop(key, None)
+        _auth_locks.pop(key, None)
+    if len(_auth_cache) >= 500:  # still too many live sessions: start over, it is only a cache
+        _auth_cache.clear()
+        _auth_locks.clear()
+
 
 class ContentRepository:
     """Data access layer for profiles, enquiries, newsletter, catalog, and blog."""
@@ -186,6 +221,7 @@ class ContentRepository:
                 return existing
             return await self.upsert_profile(user_id, full_name, email, email_verified=True)
 
+        invalidate_auth_cache(user_id)
         rows = await db_client.select("profiles", params={"id": f"eq.{user_id}", "select": "*"}, service_role=True)
         if not rows:
             return await self.upsert_profile(user_id, full_name, email, email_verified=True)
@@ -201,11 +237,26 @@ class ContentRepository:
         if not db_client.is_configured:
             return memory_store.profiles.get(user_id), memory_store.roles.get(user_id, "user")
 
-        rows = await db_client.select("profiles", params={"id": f"eq.{user_id}", "select": "*"}, user_jwt=user_jwt)
-        role_rows = await db_client.select("user_roles", params={"user_id": f"eq.{user_id}", "select": "role"}, user_jwt=user_jwt)
-        roles = [r.get("role") for r in role_rows]
-        role = "admin" if "admin" in roles else "user"
-        return (rows[0] if rows else None), role
+        key = _auth_key(user_id, user_jwt)
+        hit = _auth_cache.get(key)
+        if hit and hit[0] > time.monotonic():
+            return (dict(hit[1][0]) if hit[1][0] else None), hit[1][1]
+
+        lock = _auth_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            hit = _auth_cache.get(key)  # another request may have finished the lookup while this one waited
+            if hit and hit[0] > time.monotonic():
+                return (dict(hit[1][0]) if hit[1][0] else None), hit[1][1]
+            rows, role_rows = await asyncio.gather(
+                db_client.select("profiles", params={"id": f"eq.{user_id}", "select": "*"}, user_jwt=user_jwt),
+                db_client.select("user_roles", params={"user_id": f"eq.{user_id}", "select": "role"}, user_jwt=user_jwt),
+            )
+            roles = [r.get("role") for r in role_rows]
+            role = "admin" if "admin" in roles else "user"
+            result: tuple[dict[str, Any] | None, str] = ((rows[0] if rows else None), role)
+            _prune_auth_cache()
+            _auth_cache[key] = (time.monotonic() + _AUTH_TTL_SECONDS, result)
+        return (dict(result[0]) if result[0] else None), result[1]
 
     async def update_own_profile(self, user_id: str, user_jwt: str, payload: dict[str, Any]) -> dict[str, Any]:
         allowed = {
@@ -220,6 +271,7 @@ class ContentRepository:
             return memory_store.profiles[user_id]
 
         rows = await db_client.update("profiles", {"id": f"eq.{user_id}"}, allowed, user_jwt=user_jwt)
+        invalidate_auth_cache(user_id)
         if not rows:
             raise HTTPException(status_code=404, detail="Profile not found.")
         return rows[0]
@@ -459,25 +511,35 @@ class ContentRepository:
                 return {"table": table, "id": str(rows[0].get("id")), "status": new_status}
         return None
 
-    async def log_email(self, recipient: str, subject: str, template_name: str, result: dict[str, str]) -> None:
-        status_val = "sent" if result.get("status") == "sent" else ("queued" if result.get("status") == "skipped" else "failed")
+    async def log_email(self, recipient: str, subject: str, template_name: str, result: dict[str, Any]) -> None:
+        """Write one delivery to the email log: final status, the reason, which provider delivered it, and every attempt."""
+        raw = result.get("status")
+        status_val = "sent" if raw == "sent" else ("queued" if raw == "skipped" else "failed")
+        reason = str(result.get("reason") or "")
+        provider = str(result.get("provider") or "")
+        fallback_used = bool(result.get("fallback_used"))
+        attempts = list(result.get("attempts") or [])
+        base = {"recipient_email": recipient, "subject": subject, "template_name": template_name, "status": status_val, "error_message": reason}
+
         if not db_client.is_configured:
-            memory_store.email_logs.append({"recipient_email": recipient, "subject": subject, "template_name": template_name, "status": status_val})
+            memory_store.email_logs.append(
+                {**base, "provider": provider, "fallback_used": fallback_used, "attempts": attempts, "created_at": datetime.now(timezone.utc).isoformat()}
+            )
             return
         try:
             await db_client.insert(
                 "email_logs",
-                {
-                    "recipient_email": recipient,
-                    "subject": subject,
-                    "template_name": template_name,
-                    "status": status_val,
-                    "error_message": result.get("reason", ""),
-                },
+                {**base, "provider": provider, "fallback_used": fallback_used, "attempts": attempts},
                 service_role=True,
             )
+            return
+        except Exception as exc:
+            # most likely migrations/007_email_log_details.sql has not been run yet: keep logging with the original columns
+            logger.warning("email_logs insert with provider/attempts columns failed (%s); retrying without them", exc)
+        try:
+            await db_client.insert("email_logs", base, service_role=True)
         except Exception:
-            pass
+            logger.exception("Could not write the email log for %s (%s)", recipient, template_name)
 
     async def list_services(self) -> list[dict[str, Any]]:
         if not db_client.is_configured:
@@ -516,9 +578,11 @@ class ContentRepository:
             start = (page - 1) * page_size
             return {"items": items[start:start + page_size], "total": len(items), "page": page, "page_size": page_size, "categories": DEFAULT_CATEGORIES}
 
-        cats = await db_client.select("blog_categories", params={"order": "name.asc"})
-        posts = await db_client.select("blog_posts", params={"is_published": "eq.true", "order": "published_at.desc"})
-        links = await db_client.select("blog_post_categories")
+        cats, posts, links = await asyncio.gather(
+            db_client.select("blog_categories", params={"order": "name.asc"}),
+            db_client.select("blog_posts", params={"is_published": "eq.true", "order": "published_at.desc"}),
+            db_client.select("blog_post_categories"),
+        )
         cat_by_id = {c["id"]: {"slug": c["slug"], "name": c["name"], "description": c.get("description", "")} for c in cats}
         cats_for_post: dict[str, list[dict[str, str]]] = {}
         for ln in links:
@@ -565,10 +629,13 @@ class ContentRepository:
                 "waitlist_enquiries": list(reversed(memory_store.waitlist)),
                 "feedback_submissions": list(reversed(memory_store.feedback)),
             }
-        contacts = await db_client.select("contact_enquiries", params={"order": "created_at.desc"}, service_role=True)
-        projects = await db_client.select("project_enquiries", params={"order": "created_at.desc"}, service_role=True)
-        waitlist = await db_client.select("product_waitlist_enquiries", params={"order": "created_at.desc"}, service_role=True)
-        feedback = await db_client.select("feedback_submissions", params={"order": "created_at.desc"}, service_role=True)
+        newest_first = {"order": "created_at.desc"}
+        contacts, projects, waitlist, feedback = await asyncio.gather(
+            db_client.select("contact_enquiries", params=newest_first, service_role=True),
+            db_client.select("project_enquiries", params=newest_first, service_role=True),
+            db_client.select("product_waitlist_enquiries", params=newest_first, service_role=True),
+            db_client.select("feedback_submissions", params=newest_first, service_role=True),
+        )
         return {
             "contact_enquiries": contacts,
             "project_enquiries": projects,
@@ -618,8 +685,10 @@ class ContentRepository:
                 rec["role"] = memory_store.roles.get(uid, "user")
                 out.append(rec)
             return out
-        profiles = await db_client.select("profiles", params={"order": "created_at.desc"}, service_role=True)
-        roles = await db_client.select("user_roles", service_role=True)
+        profiles, roles = await asyncio.gather(
+            db_client.select("profiles", params={"order": "created_at.desc"}, service_role=True),
+            db_client.select("user_roles", service_role=True),
+        )
         role_map: dict[str, list[str]] = {}
         for r in roles:
             role_map.setdefault(r["user_id"], []).append(r["role"])
@@ -640,6 +709,7 @@ class ContentRepository:
             return {"user_id": target_user_id, "role": new_role}
 
         await db_client.upsert("user_roles", {"user_id": target_user_id, "role": new_role}, on_conflict="user_id,role", service_role=True)
+        invalidate_auth_cache(target_user_id)
         return {"user_id": target_user_id, "role": new_role}
 
     async def admin_create_blog_post(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -722,10 +792,42 @@ class ContentRepository:
             raise HTTPException(status_code=404, detail="Service not found.")
         return rows[0]
 
-    async def admin_list_email_logs(self) -> list[dict[str, Any]]:
+    async def admin_overview_counts(self) -> dict[str, int]:
+        """The dashboard's number cards, counted by the database instead of downloading every row of seven tables."""
         if not db_client.is_configured:
-            return list(reversed(memory_store.email_logs))
-        return await db_client.select("email_logs", params={"order": "created_at.desc", "limit": "100"}, service_role=True)
+            enquiries = await self.admin_list_enquiries()
+            blog = await self.list_blog(page=1, page_size=50)
+            return {
+                "contact_enquiries": len(enquiries["contact_enquiries"]),
+                "project_enquiries": len(enquiries["project_enquiries"]),
+                "waitlist_enquiries": len(enquiries["waitlist_enquiries"]),
+                "feedback_submissions": len(enquiries["feedback_submissions"]),
+                "newsletter_subscribers": len(await self.admin_list_subscribers()),
+                "users": len(await self.admin_list_users()),
+                "blog_posts": blog["total"],
+            }
+        names = [
+            ("contact_enquiries", "contact_enquiries", {}),
+            ("project_enquiries", "project_enquiries", {}),
+            ("waitlist_enquiries", "product_waitlist_enquiries", {}),
+            ("feedback_submissions", "feedback_submissions", {}),
+            ("newsletter_subscribers", "newsletter_subscribers", {}),
+            ("users", "profiles", {}),
+            ("blog_posts", "blog_posts", {"is_published": "eq.true"}),
+        ]
+        totals = await asyncio.gather(*[db_client.count(table, params=params, service_role=True) for _, table, params in names])
+        return {key: total for (key, _, _), total in zip(names, totals)}
+
+    async def admin_list_email_logs(self, limit: int = 100, status_filter: str = "") -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        wanted = status_filter if status_filter in ("sent", "failed", "queued") else ""
+        if not db_client.is_configured:
+            rows = [r for r in reversed(memory_store.email_logs) if not wanted or r.get("status") == wanted]
+            return rows[:limit]
+        params = {"order": "created_at.desc", "limit": str(limit)}
+        if wanted:
+            params["status"] = f"eq.{wanted}"
+        return await db_client.select("email_logs", params=params, service_role=True)
 
 
 repository = ContentRepository()

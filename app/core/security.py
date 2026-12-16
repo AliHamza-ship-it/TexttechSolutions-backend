@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -7,6 +9,8 @@ from fastapi import HTTPException, status
 from jwt import PyJWKClient
 
 from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -37,8 +41,10 @@ class SupabaseJWTVerifier:
                 detail="Authentication verification endpoint is not configured.",
             )
         now = time.time()
-        if self._jwk_client is None or self._jwk_url != jwks_url or (now - self._client_created_at) > 3600:
-            self._jwk_client = PyJWKClient(jwks_url, cache_keys=True)
+        if self._jwk_client is None or self._jwk_url != jwks_url or (now - self._client_created_at) > 6 * 3600:
+            # the key set is kept for 6 hours (PyJWT's default is 5 minutes, which made a request re-download it every
+            # few minutes); an unknown key id still triggers a refresh, so key rotation keeps working
+            self._jwk_client = PyJWKClient(jwks_url, cache_keys=True, lifespan=6 * 3600, timeout=10)
             self._jwk_url = jwks_url
             self._client_created_at = now
         return self._jwk_client
@@ -149,6 +155,14 @@ class SupabaseJWTVerifier:
             claims=claims,
         )
 
+    def prewarm(self) -> None:
+        """Download the signing keys once at start-up so the first admin login does not pay for it."""
+        try:
+            if self._settings.resolved_jwks_url:
+                self._get_jwk_client().get_signing_keys()
+        except Exception as exc:  # never block start-up on this
+            logger.warning("JWKS prewarm skipped: %s", exc)
+
     async def verify(self, token: str, require_verified_email: bool = True) -> AuthenticatedUser:
         """Verify locally; if the key type can't be checked locally, ask Supabase Auth itself.
 
@@ -157,7 +171,9 @@ class SupabaseJWTVerifier:
         GET /auth/v1/user is the authority: it only answers for a valid, unexpired, unrevoked token.
         """
         try:
-            return self.verify_access_token(token, require_verified_email=require_verified_email)
+            # PyJWKClient downloads the key set with a blocking call: run it in a worker thread so one slow download
+            # can never freeze every other request
+            return await asyncio.to_thread(self.verify_access_token, token, require_verified_email=require_verified_email)
         except HTTPException as exc:
             detail = str(exc.detail).lower()
             if "algorithm" not in detail and "signing key" not in detail:

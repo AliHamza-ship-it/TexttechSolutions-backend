@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Any
 
@@ -28,6 +29,39 @@ class SupabaseRestClient:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        """One shared client with keep-alive connections.
+
+        Before, every query opened a brand-new HTTPS connection to Supabase (DNS + TCP + TLS handshake each time), which is
+        the biggest part of why the admin dashboard needed many seconds: it runs a dozen queries. A reused connection
+        skips all of that.
+        """
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(15.0, connect=10.0),
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=30.0),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+
+    async def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Send one request on the shared client. A read (GET) is retried once if a idle kept-alive connection was already closed."""
+        client = self._http()
+        try:
+            return await client.request(method, url, **kwargs)
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.WriteError):
+            if method != "GET":
+                raise
+            return await self._http().request(method, url, **kwargs)
 
     @property
     def is_configured(self) -> bool:
@@ -67,15 +101,34 @@ class SupabaseRestClient:
         user_jwt: str | None = None,
         service_role: bool = False,
     ) -> list[dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(
-                self._rest_url(table),
-                params=params or {},
-                headers=self._headers(user_jwt=user_jwt, service_role=service_role),
-            )
+        resp = await self._send(
+            "GET",
+            self._rest_url(table),
+            params=params or {},
+            headers=self._headers(user_jwt=user_jwt, service_role=service_role),
+        )
         if resp.status_code >= 400:
             raise _fail("query", table, resp)
         return resp.json() if resp.content else []
+
+    async def count(
+        self,
+        table: str,
+        params: dict[str, str] | None = None,
+        user_jwt: str | None = None,
+        service_role: bool = False,
+    ) -> int:
+        """Row count WITHOUT downloading the rows (PostgREST `Prefer: count=exact` + a one-row range)."""
+        headers = self._headers(user_jwt=user_jwt, service_role=service_role, prefer="count=exact")
+        headers["Range-Unit"] = "items"
+        headers["Range"] = "0-0"
+        resp = await self._send("GET", self._rest_url(table), params={"select": "id", **(params or {})}, headers=headers)
+        if resp.status_code >= 400:
+            raise _fail("count", table, resp)
+        total = resp.headers.get("content-range", "").rpartition("/")[2]
+        if total.isdigit():
+            return int(total)
+        raise HTTPException(status_code=502, detail=f"Database count failed on {table}.")
 
     async def insert(
         self,
@@ -84,12 +137,12 @@ class SupabaseRestClient:
         user_jwt: str | None = None,
         service_role: bool = False,
     ) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                self._rest_url(table),
-                json=payload,
-                headers=self._headers(user_jwt=user_jwt, service_role=service_role),
-            )
+        resp = await self._send(
+            "POST",
+            self._rest_url(table),
+            json=payload,
+            headers=self._headers(user_jwt=user_jwt, service_role=service_role),
+        )
         if resp.status_code >= 400:
             raise _fail("insert", table, resp)
         rows = resp.json() if resp.content else []
@@ -103,13 +156,13 @@ class SupabaseRestClient:
         user_jwt: str | None = None,
         service_role: bool = False,
     ) -> list[dict[str, Any]]:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.patch(
-                self._rest_url(table),
-                params=match_params,
-                json=payload,
-                headers=self._headers(user_jwt=user_jwt, service_role=service_role),
-            )
+        resp = await self._send(
+            "PATCH",
+            self._rest_url(table),
+            params=match_params,
+            json=payload,
+            headers=self._headers(user_jwt=user_jwt, service_role=service_role),
+        )
         if resp.status_code >= 400:
             raise _fail("update", table, resp)
         return resp.json() if resp.content else []
@@ -122,13 +175,13 @@ class SupabaseRestClient:
         service_role: bool = True,
     ) -> dict[str, Any]:
         headers = self._headers(service_role=service_role, prefer="resolution=merge-duplicates,return=representation")
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                self._rest_url(table),
-                params={"on_conflict": on_conflict},
-                json=payload,
-                headers=headers,
-            )
+        resp = await self._send(
+            "POST",
+            self._rest_url(table),
+            params={"on_conflict": on_conflict},
+            json=payload,
+            headers=headers,
+        )
         if resp.status_code >= 400:
             raise _fail("upsert", table, resp)
         rows = resp.json() if resp.content else []

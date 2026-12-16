@@ -1,13 +1,15 @@
 import asyncio
 import logging
 import re
+import time
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formataddr
 
 import aiosmtplib
 
 from app.core.config import Settings, get_settings
-from app.services import resend_mail
+from app.services import gmail_relay, resend_mail
 from app.services.email_templates import render_email_template
 
 logger = logging.getLogger(__name__)
@@ -31,8 +33,8 @@ def explain_smtp_error(exc: Exception, host: str, port: int) -> str:
         return (
             f"Could not connect to {host}:{port} ({exc.__class__.__name__}: {exc}). "
             "Check SMTP_HOST/SMTP_PORT (Gmail: smtp.gmail.com, 587, TLS on, SSL off). "
-            "If those are right, the hosting provider is blocking outbound SMTP (Railway Free/Trial/Hobby plans do): "
-            "set RESEND_API_KEY to send over HTTPS with Resend instead."
+            "If those are right, the hosting provider is blocking outbound SMTP (Railway allows SMTP only on the Pro plan; "
+            "Free/Trial/Hobby block it). Resend sends over HTTPS and is not affected."
         )
     return f"{exc.__class__.__name__}: {exc}"
 
@@ -43,26 +45,99 @@ def clean_address(value: object) -> str:
     return addr if _ADDRESS_RE.match(addr) else ""
 
 
-class SMTPEmailService:
-    """Outgoing email delivery: SMTP (Gmail app password etc.), or Resend over HTTPS when RESEND_API_KEY is set.
+_LABEL = {"resend": "Resend", "gmail": "Gmail relay", "smtp": "SMTP"}
+_PRIORITY = ("resend", "gmail", "smtp")  # fallback order after the first choice
+_MISSING = {"resend": "RESEND_API_KEY", "gmail": "GMAIL_RELAY_URL", "smtp": "SMTP_HOST"}
 
-    The class keeps its historical name because every form router imports `smtp_service`; which transport carries the
-    mail is decided by EMAIL_PROVIDER (see app/services/resend_mail.py). Recipients are identical for both transports.
+
+def _summarise(attempts: list[dict]) -> str:
+    """One readable line for the log's Reason column: what failed, and whether a fallback rescued the email."""
+    if len(attempts) == 1:
+        return attempts[0]["reason"]
+    failed = [a for a in attempts if a["status"] != "sent"]
+    detail = " | ".join(f"{_LABEL[a['provider']]} failed: {a['reason']}" for a in failed)
+    rescued = next((a for a in attempts if a["status"] == "sent"), None)
+    if rescued:
+        return f"{detail} | Delivered through {_LABEL[rescued['provider']]} (fallback)."
+    return detail
+
+
+class SMTPEmailService:
+    """Outgoing email delivery with an automatic fallback.
+
+    Transports: Resend (HTTPS API, needs a verified domain), the Gmail relay (HTTPS to your own Apps Script, no domain) and
+    SMTP (blocked by Railway Free/Trial/Hobby). EMAIL_PROVIDER chooses which one is tried first; when it fails and
+    EMAIL_FALLBACK is on, the other configured ones are tried before the email is given up on.
+    Every attempt (provider, result, reason, time taken) is returned in result["attempts"] and saved to the email log
+    that Admin > Email Logs shows.
+
+    The class keeps its historical name because every form router imports `smtp_service`. Recipients are identical for
+    both transports.
     """
 
     def __init__(self, settings: Settings | None = None, mail: resend_mail.MailSettings | None = None) -> None:
         self._settings = settings or get_settings()
         self._mail = mail or resend_mail.MailSettings()
         self._resend_transport = None  # tests inject an httpx.MockTransport here
+        self._gmail_transport = None
 
+    # ---- which transports are usable, and in what order ----
     def provider(self) -> str:
+        """The transport that is tried first (kept for older callers)."""
         return self._mail.provider()
 
-    def is_configured(self) -> bool:
-        if self.provider() == "resend":
-            return bool(self._mail.RESEND_API_KEY.strip())
+    def resend_configured(self) -> bool:
+        return bool(self._mail.RESEND_API_KEY.strip())
+
+    def smtp_configured(self) -> bool:
         return bool(self._settings.SMTP_HOST and self._settings.SMTP_FROM_EMAIL)
 
+    def gmail_configured(self) -> bool:
+        return bool(self._mail.GMAIL_RELAY_URL.strip() and self._mail.GMAIL_RELAY_TOKEN.strip())
+
+    def _configured(self, name: str) -> bool:
+        return {"resend": self.resend_configured, "gmail": self.gmail_configured, "smtp": self.smtp_configured}[name]()
+
+    def transport_order(self) -> list[str]:
+        """Configured transports in the order they are tried. Only the first one unless EMAIL_FALLBACK is on."""
+        first = self._mail.provider()
+        order = [first] if self._configured(first) else []
+        if self._mail.EMAIL_FALLBACK:
+            order += [t for t in _PRIORITY if t != first and self._configured(t)]
+        return order
+
+    def is_configured(self) -> bool:
+        return bool(self.transport_order())
+
+    def status_summary(self) -> dict:
+        """What the admin dashboard shows above the email log (never includes passwords or API keys)."""
+        from_email = clean_address(self._mail.RESEND_FROM_EMAIL)
+        testing_sender = from_email.lower().endswith("@resend.dev")
+        return {
+            "first_choice": self._mail.provider(),
+            "fallback_enabled": bool(self._mail.EMAIL_FALLBACK),
+            "order": self.transport_order(),
+            "resend": {
+                "configured": self.resend_configured(),
+                "from_email": from_email,
+                "testing_sender": testing_sender,
+            },
+            "gmail": {
+                "configured": self.gmail_configured(),
+                "url_set": bool(self._mail.GMAIL_RELAY_URL.strip()),
+                "token_set": bool(self._mail.GMAIL_RELAY_TOKEN.strip()),
+            },
+            "smtp": {
+                "configured": self.smtp_configured(),
+                "host": self._settings.SMTP_HOST,
+                "port": self._settings.SMTP_PORT,
+                "username": self._settings.SMTP_USERNAME,
+                "from_email": self._settings.SMTP_FROM_EMAIL,
+            },
+            "owner_email": self.owner_email(),
+        }
+
+    # ---- the transports (each returns {"status": "sent"|"failed", "reason": str}) ----
     async def _send_resend(self, to_email: str, subject: str, plain_text: str, html_body: str, template_name: str, reply_to: str) -> dict[str, str]:
         from_email = clean_address(self._mail.RESEND_FROM_EMAIL)
         if not from_email:
@@ -81,23 +156,20 @@ class SMTPEmailService:
             logger.warning("Resend failed for %s (%s): %s", to_email, template_name, result["reason"])
         return result
 
-    async def send_email(
-        self,
-        to_email: str,
-        subject: str,
-        plain_text: str,
-        html_body: str,
-        template_name: str = "generic",
-        reply_to: str = "",
-    ) -> dict[str, str]:
-        if not self.is_configured():
-            missing = "RESEND_API_KEY" if self.provider() == "resend" else "SMTP_HOST"
-            logger.info("%s not configured; skipping network send for %s (%s)", missing, to_email, template_name)
-            return {"status": "skipped", "reason": f"{missing} not configured"}
+    async def _send_gmail(self, to_email: str, subject: str, plain_text: str, html_body: str, template_name: str, reply_to: str) -> dict[str, str]:
+        return await gmail_relay.send_via_gmail_relay(
+            url=self._mail.GMAIL_RELAY_URL,
+            token=self._mail.GMAIL_RELAY_TOKEN,
+            to=to_email,
+            subject=subject,
+            text=plain_text,
+            html=html_body,
+            reply_to=reply_to,
+            sender_name=self._mail.RESEND_FROM_NAME,
+            transport=self._gmail_transport,
+        )
 
-        if self.provider() == "resend":
-            return await self._send_resend(to_email, subject, plain_text, html_body, template_name, reply_to)
-
+    async def _send_smtp(self, to_email: str, subject: str, plain_text: str, html_body: str, template_name: str, reply_to: str) -> dict[str, str]:
         msg = EmailMessage()
         msg["Subject"] = subject
         msg["From"] = formataddr((self._settings.SMTP_FROM_NAME, self._settings.SMTP_FROM_EMAIL))
@@ -123,6 +195,64 @@ class SMTPEmailService:
             reason = explain_smtp_error(exc, self._settings.SMTP_HOST, self._settings.SMTP_PORT)
             logger.warning("SMTP send failed for %s (%s): %s", to_email, template_name, reason)
             return {"status": "failed", "reason": reason}
+
+    async def send_email(
+        self,
+        to_email: str,
+        subject: str,
+        plain_text: str,
+        html_body: str,
+        template_name: str = "generic",
+        reply_to: str = "",
+        only: str | None = None,
+    ) -> dict:
+        """Send one email, falling back to the other transport when the first fails.
+
+        Returns {"status": "sent" | "failed" | "skipped", "reason": str, "provider": str, "fallback_used": bool,
+        "attempts": [{"provider", "status", "reason", "duration_ms", "at"}, ...]}.
+        `only` ("resend", "gmail" or "smtp") skips the fallback and tests that one transport (used by the admin test button).
+        """
+        order = self.transport_order()
+        if only:
+            order = [only] if only in _PRIORITY and self._configured(only) else []
+            if not order:
+                return {"status": "skipped", "reason": f"{_MISSING.get(only, 'The email provider')} not configured"}
+        if not order:
+            missing = _MISSING[self.provider()]
+            logger.info("%s not configured; skipping network send for %s (%s)", missing, to_email, template_name)
+            return {"status": "skipped", "reason": f"{missing} not configured"}
+
+        attempts: list[dict] = []
+        for name in order:
+            started = time.monotonic()
+            sender = {"resend": self._send_resend, "gmail": self._send_gmail, "smtp": self._send_smtp}[name]
+            try:
+                res = await sender(to_email, subject, plain_text, html_body, template_name, reply_to)
+            except Exception as exc:  # a crash inside one transport must not stop the fallback
+                logger.exception("%s crashed while sending %s", name, template_name)
+                res = {"status": "failed", "reason": f"{exc.__class__.__name__}: {exc}"}
+            attempts.append(
+                {
+                    "provider": name,
+                    "status": "sent" if res.get("status") == "sent" else "failed",
+                    "reason": str(res.get("reason") or "")[:1200],
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+            )
+            if attempts[-1]["status"] == "sent":
+                break
+            if len(order) > 1 and name == order[0]:
+                logger.warning("%s failed for %s (%s); trying %s", _LABEL[name], to_email, template_name, _LABEL[order[1]])
+
+        delivered = next((a for a in attempts if a["status"] == "sent"), None)
+        return {
+            "status": "sent" if delivered else "failed",
+            "reason": _summarise(attempts),
+            "provider": (delivered or attempts[0])["provider"],
+            "fallback_used": bool(delivered and len(attempts) > 1),
+            "attempts": attempts,
+        }
 
     # ------------------------------------------------------------------
     # Form submissions

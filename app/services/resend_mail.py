@@ -8,7 +8,12 @@ Settings live here (not in app/core/config.py) so adding Resend does not touch a
     RESEND_API_KEY       the key from resend.com/api-keys (starts with re_)
     RESEND_FROM_EMAIL    sender address; onboarding@resend.dev while testing, then an address on YOUR verified domain
     RESEND_FROM_NAME     sender display name (optional)
-    EMAIL_PROVIDER       auto (default) | resend | smtp.  auto = Resend when RESEND_API_KEY is set, otherwise SMTP
+    GMAIL_RELAY_URL      Google Apps Script web app URL (ends in /exec): sends from your own Gmail over HTTPS, no domain
+    GMAIL_RELAY_TOKEN    the secret typed into that script (see scripts/gmail_relay.gs and app/services/gmail_relay.py)
+    EMAIL_PROVIDER       auto (default) | resend | gmail | smtp.  Which transport is tried FIRST.
+                         auto = Resend when RESEND_API_KEY is set, else the Gmail relay when GMAIL_RELAY_URL is set, else SMTP
+    EMAIL_FALLBACK       true (default) | false.  When the first transport fails, try the other configured ones
+                         (order: Resend, Gmail relay, SMTP) before giving up. Every attempt is written to Admin > Email Logs.
     OWNER_EMAIL          optional; only used when SMTP_USERNAME is not an email address
 """
 import asyncio
@@ -31,13 +36,18 @@ class MailSettings(BaseSettings):
     RESEND_API_KEY: str = Field(default="")
     RESEND_FROM_EMAIL: str = Field(default="onboarding@resend.dev")
     RESEND_FROM_NAME: str = Field(default="Text Tech Ai innovations")
+    EMAIL_FALLBACK: bool = Field(default=True)
+    GMAIL_RELAY_URL: str = Field(default="")
+    GMAIL_RELAY_TOKEN: str = Field(default="")
     OWNER_EMAIL: str = Field(default="")
 
     def provider(self) -> str:
         choice = (self.EMAIL_PROVIDER or "auto").strip().lower()
-        if choice in ("smtp", "resend"):
+        if choice in ("smtp", "resend", "gmail"):
             return choice
-        return "resend" if self.RESEND_API_KEY.strip() else "smtp"
+        if self.RESEND_API_KEY.strip():
+            return "resend"
+        return "gmail" if self.GMAIL_RELAY_URL.strip() else "smtp"
 
 
 async def _sleep(seconds: float) -> None:  # separate function so tests can skip the wait
